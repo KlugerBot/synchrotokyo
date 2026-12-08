@@ -1,8 +1,8 @@
-# STEP2B - full cell copied from docs/RevRL4COCODE.txt, lines 8448-18505.
+# STEP2B - full cell copied from docs/RevRL4COCODE.txt, lines 8436-18509.
 # Replace the whole STEP2B cell in Colab with this code.
 
 # Step2B. Run the same preparation or routing stage for both screening orders.
-for _screening_arm in globals().get("STEP2_ARMS_TO_RUN", SCREENING_ARMS):
+for _screening_arm in SCREENING_ARMS:
     select_screening_arm(_screening_arm)
     _tokyo_cbd_run_block('Step 2B.0 · Train road and transit request rankers', '''# STEP 2B.0 — TRAIN ROAD AND PT REQUEST RANKERS
 # Run after 2A. Historical production screening results are read-only.
@@ -287,7 +287,7 @@ if STEP2_USE_RL4CO:
             return float(self.rewards[choice]) * weight, self.checks >= self.budget or not self.remaining
 
     def step2_load_replay(project_root, prep):
-        history = project_root / globals().get("STEP2_HISTORY_FOLDER", "4. Output Data")
+        history = project_root / "4. Output Data"
         road_path = history / "Step2DConventionalRoutes/Step2DARoadTravelTimeMatrix.pkl"
         pt_path = history / "Step2GBDetailedItineraries/Step2GBDetailedItineraries.pkl"
         for path in (road_path, pt_path):
@@ -296,10 +296,26 @@ if STEP2_USE_RL4CO:
         road, pt = pd.read_pickle(road_path), pd.read_pickle(pt_path)
         if not (road.get("step2da_od_candidate_library_complete") and pt.get("step2gb_full_production_complete")):
             raise ValueError("Use completed historical road and PT screening checkpoints.")
-        for manifest in (road, pt):
-            if (manifest["cbd_scope_signature"] != prep["cbd_scope_signature"]
-                    or pd.Timestamp(manifest["service_date"]).date() != pd.Timestamp(prep["service_date"]).date()):
-                raise ValueError("Historical screening scope or service date differs from Step 2A.")
+        # The rankers learn from route features (facilities, road and PT network),
+        # not from parcel quantities. A new OD changes only demand_source_signature,
+        # so history is accepted when every other part of the CBD scope matches.
+        def scope_without_demand(scope):
+            return {key: value for key, value in scope.items() if key != "demand_source_signature"}
+        current_scope = prep.get("cbd_study_scope")
+        for manifest, label in ((road, "road"), (pt, "PT")):
+            if pd.Timestamp(manifest["service_date"]).date() != pd.Timestamp(prep["service_date"]).date():
+                raise ValueError(f"Historical {label} screening service date differs from Step 2A.")
+            if manifest["cbd_scope_signature"] == prep["cbd_scope_signature"]:
+                continue
+            saved_scope = manifest.get("cbd_study_scope")
+            if not isinstance(saved_scope, dict) or not isinstance(current_scope, dict):
+                raise ValueError(f"Historical {label} screening scope differs from Step 2A and has no scope details to compare.")
+            differs = sorted(key for key in set(saved_scope) | set(current_scope)
+                             if key != "demand_source_signature" and saved_scope.get(key) != current_scope.get(key))
+            if differs:
+                raise ValueError(f"Historical {label} screening scope differs from Step 2A in: {differs}")
+            print(f"[RL4CO] Historical {label} screening uses an older OD file; same wards, facilities and network. "
+                  "Training on its route features.", flush=True)
 
         roads = pd.concat([pd.read_parquet(path) for path in road["step2da_evaluated_result_part_files"]], ignore_index=True)
         unresolved = roads["missing_reason"].fillna("").astype(str).str.startswith("UNRESOLVED_")

@@ -118,15 +118,6 @@ from time import perf_counter as _screen_clock
 
 SCREENING_TIMES = {}
 SCREENING_ARMS = ("Baseline", "RL4CO")
-# History pass: Step 2B.0 trains the RL4CO rankers on a completed screening run
-# made on the SAME demand (OD) as Step 2A. After the OD changes, set this to True
-# and run STEP 2A, STEP 2B and STEP 2C once. That runs only the "History" arm
-# (original screening order) into STEP2_HISTORY_FOLDER and stops after Step 2C.4.
-# Then set it back to False and run STEP 2B and STEP 2C as usual.
-# The old "4. Output Data" folder is left untouched.
-STEP2_HISTORY_PASS = False
-STEP2_HISTORY_FOLDER = "4. Output Data (CBD history)"
-STEP2_ARMS_TO_RUN = ("History",) if STEP2_HISTORY_PASS else SCREENING_ARMS
 MODEL_DIM, MODEL_HEADS, MODEL_DROPOUT = 256, 8, 0.1
 MODEL_LR = 1e-4
 POMO_STARTS = 4
@@ -136,13 +127,10 @@ STEP4_MODE = "full"  # "pilot" restricts Step 4 to eight OD–carrier groups per
 
 def select_screening_arm(arm):
     global STEP2_USE_RL4CO, STEP2_TEST_FOLDER
-    if arm not in SCREENING_ARMS and arm != "History":
+    if arm not in SCREENING_ARMS:
         raise ValueError(f"Unknown screening arm: {arm}")
     STEP2_USE_RL4CO = arm == "RL4CO"
-    if arm == "History":  # Original screening order, saved as Step 2B.0 training history.
-        STEP2_TEST_FOLDER = globals().get("STEP2_HISTORY_FOLDER", "4. Output Data (CBD history)")
-    else:
-        STEP2_TEST_FOLDER = f"0. TestRL4CO/Step2{step2_mode}-{arm}-AttentionRollout"
+    STEP2_TEST_FOLDER = f"0. TestRL4CO/Step2{step2_mode}-{arm}-AttentionRollout"
     print(f"[STEP 2] {step2_mode} / {arm}: {STEP2_TEST_PROJECT_ROOT / STEP2_TEST_FOLDER}")
 
 
@@ -2830,7 +2818,7 @@ Downstream GTFS routing must honor the four operators and GTFS_RETAINED_ROUTE re
 
 **2.   STEP 2A**
 # Step2A. Run the same preparation or routing stage for both screening orders.
-for _screening_arm in globals().get("STEP2_ARMS_TO_RUN", SCREENING_ARMS):
+for _screening_arm in SCREENING_ARMS:
     select_screening_arm(_screening_arm)
     _tokyo_cbd_run_block('Step 2A.1 · Prepare demand, facilities, and routing inputs', '''# ============================================================
 # STEP 2A — PREPARE PHYSICAL-NODE ROUTING INPUTS
@@ -8446,7 +8434,7 @@ Main pickle:
 
 **3.   STEP2B**
 # Step2B. Run the same preparation or routing stage for both screening orders.
-for _screening_arm in globals().get("STEP2_ARMS_TO_RUN", SCREENING_ARMS):
+for _screening_arm in SCREENING_ARMS:
     select_screening_arm(_screening_arm)
     _tokyo_cbd_run_block('Step 2B.0 · Train road and transit request rankers', '''# STEP 2B.0 — TRAIN ROAD AND PT REQUEST RANKERS
 # Run after 2A. Historical production screening results are read-only.
@@ -8731,7 +8719,7 @@ if STEP2_USE_RL4CO:
             return float(self.rewards[choice]) * weight, self.checks >= self.budget or not self.remaining
 
     def step2_load_replay(project_root, prep):
-        history = project_root / globals().get("STEP2_HISTORY_FOLDER", "4. Output Data")
+        history = project_root / "4. Output Data"
         road_path = history / "Step2DConventionalRoutes/Step2DARoadTravelTimeMatrix.pkl"
         pt_path = history / "Step2GBDetailedItineraries/Step2GBDetailedItineraries.pkl"
         for path in (road_path, pt_path):
@@ -8740,10 +8728,26 @@ if STEP2_USE_RL4CO:
         road, pt = pd.read_pickle(road_path), pd.read_pickle(pt_path)
         if not (road.get("step2da_od_candidate_library_complete") and pt.get("step2gb_full_production_complete")):
             raise ValueError("Use completed historical road and PT screening checkpoints.")
-        for manifest in (road, pt):
-            if (manifest["cbd_scope_signature"] != prep["cbd_scope_signature"]
-                    or pd.Timestamp(manifest["service_date"]).date() != pd.Timestamp(prep["service_date"]).date()):
-                raise ValueError("Historical screening scope or service date differs from Step 2A.")
+        # The rankers learn from route features (facilities, road and PT network),
+        # not from parcel quantities. A new OD changes only demand_source_signature,
+        # so history is accepted when every other part of the CBD scope matches.
+        def scope_without_demand(scope):
+            return {key: value for key, value in scope.items() if key != "demand_source_signature"}
+        current_scope = prep.get("cbd_study_scope")
+        for manifest, label in ((road, "road"), (pt, "PT")):
+            if pd.Timestamp(manifest["service_date"]).date() != pd.Timestamp(prep["service_date"]).date():
+                raise ValueError(f"Historical {label} screening service date differs from Step 2A.")
+            if manifest["cbd_scope_signature"] == prep["cbd_scope_signature"]:
+                continue
+            saved_scope = manifest.get("cbd_study_scope")
+            if not isinstance(saved_scope, dict) or not isinstance(current_scope, dict):
+                raise ValueError(f"Historical {label} screening scope differs from Step 2A and has no scope details to compare.")
+            differs = sorted(key for key in set(saved_scope) | set(current_scope)
+                             if key != "demand_source_signature" and saved_scope.get(key) != current_scope.get(key))
+            if differs:
+                raise ValueError(f"Historical {label} screening scope differs from Step 2A in: {differs}")
+            print(f"[RL4CO] Historical {label} screening uses an older OD file; same wards, facilities and network. "
+                  "Training on its route features.", flush=True)
 
         roads = pd.concat([pd.read_parquet(path) for path in road["step2da_evaluated_result_part_files"]], ignore_index=True)
         unresolved = roads["missing_reason"].fillna("").astype(str).str.startswith("UNRESOLVED_")
@@ -19007,9 +19011,8 @@ if not all(name in globals() for name in ('CandidateAttention', 'step2_rank_requ
     _tokyo_cbd_run_block('Step 2C restart · PT scoring helpers', 'from pathlib import Path\n\nimport importlib.metadata\n\nimport json\n\nimport subprocess\n\nimport sys\n\nimport numpy as np\n\nimport pandas as pd\n\nif \'STEP2_TEST_FOLDER\' not in globals():\n    raise RuntimeError(\'Run the Step 2A.0 setup cell first.\')\n\ntry:\n    rl4co_version = importlib.metadata.version(\'rl4co\')\nexcept importlib.metadata.PackageNotFoundError:\n    rl4co_version = None\nif rl4co_version != \'0.7.0\':\n    subprocess.check_call([sys.executable, \'-m\', \'pip\', \'install\', \'-q\', \'rl4co==0.7.0\'])\n\nimport torch\nfrom torch import nn\nfrom tensordict import TensorDict\nfrom rl4co.envs.common.base import RL4COEnvBase\nfrom rl4co.models import REINFORCE\nfrom rl4co.models.rl.reinforce.baselines import REINFORCEBaseline\nPILOT_DEVICE = torch.device(\'cuda\' if torch.cuda.is_available() else \'cpu\')\nclass CandidateAttention(nn.Module):\n    """Encode the available actions jointly and assign each action a logit."""\n\n    def __init__(self, feature_count):\n        super().__init__()\n        self.project = nn.Linear(feature_count, MODEL_DIM)\n        self.encoder = nn.MultiheadAttention(MODEL_DIM, MODEL_HEADS, dropout=MODEL_DROPOUT, batch_first=True)\n        self.norm = nn.LayerNorm(MODEL_DIM)\n        self.pointer = nn.Linear(MODEL_DIM, MODEL_DIM, bias=False)\n\n    def forward(self, features):\n        embedded = self.project(features.unsqueeze(0))\n        context, _ = self.encoder(embedded, embedded, embedded, need_weights=False)\n        encoded = self.norm(embedded + context)\n        query = self.pointer(encoded.mean(dim=1, keepdim=True))\n        return 10 * torch.tanh((encoded * query).sum(-1).squeeze(0) / MODEL_DIM ** 0.5)\n\n    @torch.no_grad()\n    def score(self, features):\n        inputs = torch.as_tensor(features, dtype=torch.float32, device=self.project.weight.device)\n        parts = []\n        if len(inputs) <= POMO_SCORE_CHUNK:\n            return self(inputs).cpu().numpy()\n        for start in range(0, len(inputs), POMO_SCORE_CHUNK):\n            parts.append(self(inputs[start:start + POMO_SCORE_CHUNK]).cpu().numpy())\n        return np.concatenate(parts)\nclass SharedStartBaseline(REINFORCEBaseline):\n    """The reference is the mean reward across starts of this instance."""\n\n    def eval(self, td, reward, env=None):\n        return (td[\'reference_reward\'], 0)\nclass PilotDecisionEnv(RL4COEnvBase):\n    """TensorDict adapter for variable-length lists of feasible actions."""\n    name = \'tokyo_cbd_pilot\'\n\n    def __init__(self):\n        super().__init__(seed=42, check_solution=False)\n\n    def _set_seed(self, seed):\n        self.rng = torch.Generator().manual_seed(seed)\n\n    def _reset(self, td=None, batch_size=None):\n        return self.observation()\n\n    def observation(self, reward=0.0, done=False):\n        features = np.empty((0, self.feature_count), np.float32) if done else self.features()\n        if not done and (features.ndim != 2 or not len(features) or (not np.isfinite(features).all())):\n            raise ValueError(\'Expected a nonempty matrix of finite feasible action features.\')\n        return TensorDict({\'features\': torch.as_tensor(features, dtype=torch.float32), \'action_mask\': torch.ones(len(features), dtype=torch.bool), \'reward\': torch.tensor(reward, dtype=torch.float32), \'done\': torch.tensor(done)}, batch_size=[])\n\n    def _step(self, td):\n        action = int(td[\'action\'])\n        if not 0 <= action < len(td[\'action_mask\']) or not td[\'action_mask\'][action]:\n            raise ValueError(\'Action outside the current feasible choices.\')\n        reward, done = self.advance(action)\n        return self.observation(reward, done)\n\n    def _get_reward(self, td, actions):\n        return td[\'reward\']\ndef pilot_rollout(env, policy, greedy, first=None):\n    state = env._reset()\n    device = next(policy.parameters()).device\n    reward, log_probabilities = (0.0, [])\n    while not bool(state[\'done\']):\n        features = state[\'features\'].to(device)\n        mask = state[\'action_mask\'].to(device)\n        if first is not None:\n            action = torch.tensor(first, device=device)\n            first = None\n        else:\n            logits = torch.cat([policy(piece) for piece in features.split(POMO_SCORE_CHUNK)])\n            logits = logits.masked_fill(~mask, -torch.inf)\n            distribution = torch.distributions.Categorical(logits=logits)\n            action = logits.argmax() if greedy else distribution.sample()\n            if not greedy:\n                log_probabilities.append(distribution.log_prob(action))\n        state = env.step(state.set(\'action\', action.cpu()))[\'next\']\n        reward += float(state[\'reward\'])\n    return (reward, torch.stack(log_probabilities).sum() if log_probabilities else None)\ndef pilot_train_attention(instances, make_env, *, epochs, validation, batch_size=16, checkpoint=None, input_identity=None):\n    if not instances:\n        raise ValueError(\'No training instances are available for the attention policy.\')\n    cuda_devices = list(range(torch.cuda.device_count())) if PILOT_DEVICE.type == \'cuda\' else []\n    with torch.random.fork_rng(devices=cuda_devices):\n        torch.manual_seed(42)\n        rng = np.random.default_rng(42)\n        env = make_env(instances[0])\n        policy = CandidateAttention(env.feature_count).to(PILOT_DEVICE)\n        model = REINFORCE(env, policy, baseline=SharedStartBaseline())\n        optimizer = torch.optim.Adam(policy.parameters(), lr=MODEL_LR, weight_decay=0)\n        print(f\'[RL4CO] {type(env).__name__}: {PILOT_DEVICE}\', flush=True)\n        best_score, best_state = (-np.inf, None)\n        first_epoch = 0\n        identity = pilot_training_identity(input_identity, epochs, batch_size)\n        if checkpoint is not None and checkpoint.is_file():\n            saved = torch.load(checkpoint, map_location=\'cpu\', weights_only=True)\n            if saved.get(\'identity\') == identity:\n                first_epoch = saved[\'epoch\']\n                policy.load_state_dict(saved[\'model\'])\n                optimizer.load_state_dict(saved[\'optimizer\'])\n                best_score, best_state = (saved[\'best_score\'], saved[\'best_state\'])\n                rng.bit_generator.state = saved[\'numpy_rng\']\n                torch.random.set_rng_state(saved[\'torch_rng\'])\n                if len(saved[\'cuda_rng\']) == len(cuda_devices) and cuda_devices:\n                    torch.cuda.set_rng_state_all(saved[\'cuda_rng\'])\n                print(f\'[RESUME] {type(env).__name__}: {first_epoch}/{epochs} epochs on Drive.\', flush=True)\n        for epoch in range(first_epoch, epochs):\n            policy.train()\n            order = rng.permutation(len(instances))\n            for start in range(0, len(order), batch_size):\n                indices = order[start:start + batch_size]\n                optimizer.zero_grad(set_to_none=True)\n                for index in indices:\n                    instance = instances[index]\n                    action_count = len(make_env(instance)._reset()[\'features\'])\n                    count = min(POMO_STARTS, action_count)\n                    if count < 2:\n                        continue\n                    firsts = rng.choice(action_count, size=count, replace=False)\n                    rollouts = [pilot_rollout(make_env(instance), policy, False, int(first)) for first in firsts]\n                    returns = np.asarray([reward for reward, _ in rollouts])\n                    learnable = [(reward, logp) for reward, logp in rollouts if logp is not None]\n                    if not learnable:\n                        continue\n                    batch = TensorDict({\'reference_reward\': torch.full((len(learnable),), float(returns.mean()), device=PILOT_DEVICE)}, batch_size=[len(learnable)])\n                    loss = model.calculate_loss(batch, batch, {\'reward\': torch.tensor([reward for reward, _ in learnable], dtype=torch.float32, device=PILOT_DEVICE), \'log_likelihood\': torch.stack([lp for _, lp in learnable])})[\'loss\']\n                    if not torch.isfinite(loss):\n                        raise ValueError(\'Non-finite REINFORCE loss.\')\n                    (loss * len(learnable) / count / len(indices)).backward()\n                torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)\n                optimizer.step()\n            policy.eval()\n            with torch.no_grad():\n                score = float(np.mean([pilot_rollout(make_env(case), policy, True)[0] for case in validation])) if validation else None\n            if score is not None and score > best_score:\n                best_score, best_state = (score, {k: v.clone() for k, v in pilot_policy_state_dict(policy).items()})\n            if checkpoint is not None:\n                checkpoint.parent.mkdir(parents=True, exist_ok=True)\n                pending = checkpoint.with_suffix(\'.tmp\')\n                torch.save(dict(identity=identity, epoch=epoch + 1, model=pilot_policy_state_dict(policy), optimizer=optimizer.state_dict(), best_score=best_score, best_state=best_state, numpy_rng=rng.bit_generator.state, torch_rng=torch.random.get_rng_state(), cuda_rng=torch.cuda.get_rng_state_all() if cuda_devices else []), pending)\n                pending.replace(checkpoint)\n            print(f\'[RL4CO] {type(env).__name__} epoch {epoch + 1}/{epochs}, validation={score}\', flush=True)\n        if best_state is not None:\n            policy.load_state_dict(best_state)\n        policy.validation_return = best_score if best_state is not None else None\n    return policy.eval()\ndef pilot_training_identity(source, epochs, batch_size):\n    payload = (source, epochs, batch_size, MODEL_DIM, MODEL_HEADS, MODEL_DROPOUT, MODEL_LR, POMO_STARTS, POMO_SCORE_CHUNK)\n    return step2_sha256(repr(payload).encode(\'utf-8\')).hexdigest()\ndef pilot_policy_state_dict(policy):\n    return {key: value.detach().cpu() for key, value in policy.state_dict().items()}\ndef pilot_policy_digest(policy, tag, *arrays):\n    digest = step2_sha256(tag.encode())\n    for value in (*arrays, *pilot_policy_state_dict(policy).values()):\n        digest.update(np.asarray(value).tobytes())\n    return digest.hexdigest()\nSTEP2_REQUEST_RANKERS = {}\n\ndef step2_ranker_identity(kind):\n    if not STEP2_USE_RL4CO:\n        return \'ORIGINAL_ORDER\'\n    if kind not in STEP2_REQUEST_RANKERS:\n        raise RuntimeError(\'Run Step 2B.0 before RL4CO screening.\')\n    return STEP2_REQUEST_RANKERS[kind][\'identity\']\n\ndef step2_request_features(frame, kind):\n    if kind == \'road\':\n        names = [\'straight_line_distance_km_screening_only\', \'screening_driving_time_min\', \'screening_tailpipe_co2_kg\', \'mapping_activation_tier\', \'screening_rank_score\']\n        extra = [frame[\'vehicle_profile\'].eq(\'TRUCK\'), frame[\'road_release_id\'].eq(\'ROAD_RELEASE_1400\')]\n    else:\n        names = [\'physical_pt_travel_time_min\', \'step2ga_physical_rank_within_od_window\']\n        departure = pd.to_datetime(frame[\'departure_time_slice\'], errors=\'coerce\')\n        extra = [frame[\'physical_screen_promising\'], departure.dt.hour + departure.dt.minute / 60]\n    return np.column_stack([pd.to_numeric(column, errors=\'coerce\').to_numpy(dtype=np.float32, na_value=np.nan) for column in [*[frame[name] for name in names], *extra]])\n\ndef step2_normalize_features(features, center, scale):\n    present = np.isfinite(features)\n    values = np.where(present, features, center)\n    return np.column_stack((np.clip((values - center) / scale, -8, 8), ~present)).astype(np.float32)\n\ndef step2_rank_requests(frame, kind):\n    if frame.empty or not STEP2_USE_RL4CO:\n        return frame\n    step2_ranker_identity(kind)\n    ranker = STEP2_REQUEST_RANKERS[kind]\n    x = step2_normalize_features(step2_request_features(frame, kind), ranker[\'center\'], ranker[\'scale\'])\n    scores = ranker[\'policy\'].score(x)\n    return frame.iloc[np.argsort(-scores, kind=\'stable\')]')
 
 # A fresh kernel needs the committed road outputs and the exact saved PT ranker.
-for _arm in globals().get("STEP2_ARMS_TO_RUN", SCREENING_ARMS):
-    _road = Path(STEP2_TEST_PROJECT_ROOT) / (globals().get("STEP2_HISTORY_FOLDER", "4. Output Data (CBD history)")
-        if _arm == "History" else f"0. TestRL4CO/Step2{step2_mode}-{_arm}-AttentionRollout")
+for _arm in SCREENING_ARMS:
+    _road = Path(STEP2_TEST_PROJECT_ROOT) / "0. TestRL4CO" / f"Step2{step2_mode}-{_arm}-AttentionRollout"
     _road /= "Step2DConventionalRoutes/Step2DCConventionalRoutes.pkl"
     if not _road.is_file():
         raise FileNotFoundError(f"Step 2C needs the finished Step 2B road outputs for {_arm}: {_road}")
@@ -19030,8 +19033,7 @@ def load_saved_pt_ranker():
                                       identity=identity)
     print(f"[RESUME] Loaded the exact saved PT ranker {identity[:12]} from Drive.", flush=True)
 
-if "RL4CO" in globals().get("STEP2_ARMS_TO_RUN", SCREENING_ARMS):
-    load_saved_pt_ranker()
+load_saved_pt_ranker()
 
 
 def resume_pt_package(run, output, marker_name, main_name, identity, publish, read_json, digest):
@@ -19055,7 +19057,7 @@ def resume_pt_package(run, output, marker_name, main_name, identity, publish, re
 
 
 # Step2C. Run the same preparation or routing stage for both screening orders.
-for _screening_arm in globals().get("STEP2_ARMS_TO_RUN", SCREENING_ARMS):
+for _screening_arm in SCREENING_ARMS:
     select_screening_arm(_screening_arm)
     _tokyo_cbd_run_block('Step 2C.1 · Screen OD pairs and transit departure windows', '''# ============================================================
 # STEP 2E — FAST, AUDITED PUBLIC-TRANSPORT OD/TIME SCREEN
@@ -28951,9 +28953,6 @@ if __name__=="__main__":
 ''')
 
     SCREENING_TIMES[(_screening_arm, 'transit')] = _screen_clock() - _screen_started
-    if _screening_arm == "History":
-        print(f"[HISTORY] Step 2C.4 complete in {STEP2_TEST_FOLDER}. Set STEP2_HISTORY_PASS = False and run STEP 2B and STEP 2C.", flush=True)
-        continue  # Steps 2G-R to 2M are not needed for the ranker history.
     _tokyo_cbd_run_block('Step 2G-R · Re-rank cached itineraries with aligned train geometry', '''# STEP 2G-R — RE-RANK VERIFIED CACHED ALTERNATIVES USING CORRECTED TRAIN METRICS
 # Run after completed 2G-B. No new R5 PT searches; original output files stay preserved.
 from pathlib import Path
@@ -51577,8 +51576,7 @@ def _rp_execute_cell(entry, **kwargs):
 if __name__ == "__main__":
     _rp_execute_cell('main')''')
 
-if not globals().get("STEP2_HISTORY_PASS", False):
-  _tokyo_cbd_run_block('Step 2 benchmark · Matched road and transit request budgets', '''# Read both completed Step 2 arms and compare per-group counts under the same limits.
+_tokyo_cbd_run_block('Step 2 benchmark · Matched road and transit request budgets', '''# Read both completed Step 2 arms and compare per-group counts under the same limits.
 import json
 from pathlib import Path
 
@@ -51673,12 +51671,11 @@ else:
 ''')
 
 
-if not globals().get("STEP2_HISTORY_PASS", False):
-    _screen_times_path = Path(STEP2_TEST_PROJECT_ROOT) / "0. TestRL4CO" / f"Step2{step2_mode}ScreeningTimes.csv"
-    pd.DataFrame([
-        dict(arm=arm, mode=mode, wall_seconds=seconds, timing_scope="stage_wall_includes_cache_or_resume")
-        for (arm, mode), seconds in sorted(SCREENING_TIMES.items())
-    ]).to_csv(_screen_times_path, index=False)
+_screen_times_path = Path(STEP2_TEST_PROJECT_ROOT) / "0. TestRL4CO" / f"Step2{step2_mode}ScreeningTimes.csv"
+pd.DataFrame([
+    dict(arm=arm, mode=mode, wall_seconds=seconds, timing_scope="stage_wall_includes_cache_or_resume")
+    for (arm, mode), seconds in sorted(SCREENING_TIMES.items())
+]).to_csv(_screen_times_path, index=False)
 ======================================================================================================================================
 [RESUME] Loaded the exact saved PT ranker f589b912c6ef from Drive.
 [STEP 2] Full / Baseline: /content/drive/MyDrive/PhDStage1Colab/0. TestRL4CO/Step2Full-Baseline-AttentionRollout

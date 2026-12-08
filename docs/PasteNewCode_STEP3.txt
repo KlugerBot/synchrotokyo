@@ -1,4 +1,4 @@
-# STEP3 - full cell copied from docs/RevRL4COCODE.txt, lines 57371-64351.
+# STEP3 - full cell copied from docs/RevRL4COCODE.txt, lines 57368-64348.
 # Replace the whole STEP3 cell in Colab with this code.
 
 # Step 3. Rebuild each beam ranking against each independently certified Step 2 pool.
