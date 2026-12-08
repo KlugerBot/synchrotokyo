@@ -25611,6 +25611,24 @@ def gb_java_list_factory(J,jpype,minutes):
 
 
 
+def gb_drive_probe(action, default):
+    """Run a read-only Google Drive check. Retry transient Drive I/O errors;
+    if Drive still fails, return default so the route is computed (a cache miss)."""
+    import time
+    for wait in (0, 2, 5, 10, 20):
+        if wait:
+            print(f"[DRIVE] Transient Drive I/O error on a cache lookup; retrying in {wait}s", flush=True)
+            time.sleep(wait)
+        try:
+            return action()
+        except FileNotFoundError:
+            return default
+        except OSError:
+            continue
+    print("[DRIVE] Drive cache lookup still failing; treating it as a cache miss and routing instead.", flush=True)
+    return default
+
+
 class GBCache:
     def __init__(self, folder, binding, local=None, static_binding=None, peers=()):
         self.folder, self.binding = Path(folder), binding
@@ -25685,11 +25703,8 @@ class GBCache:
             saved = self.query_directories.get(directory)
         if saved is not None and not refresh and not force:
             return saved[1]
-        try:
-            info = directory.stat()
-            revision = (info.st_mtime_ns, info.st_ctime_ns)
-        except FileNotFoundError:
-            revision = None
+        info = gb_drive_probe(directory.stat, None)
+        revision = (info.st_mtime_ns, info.st_ctime_ns) if info is not None else None
         with self.lock:
             saved = self.query_directories.get(directory)
             if saved is not None and saved[0] == revision and not force:
@@ -25703,7 +25718,7 @@ class GBCache:
             return flight.result()
         try:
             # Names only: do not stat every query file inside a mounted Drive folder.
-            names = {file.name for file in directory.glob('*.json.gz')} if revision is not None else set()
+            names = gb_drive_probe(lambda: {file.name for file in directory.glob('*.json.gz')}, set()) if revision is not None else set()
             with self.lock:
                 self.query_directories[directory] = (revision, names)
                 self.stats['query_directory_scans'] += 1
@@ -25764,7 +25779,7 @@ class GBCache:
                 if file.name in names:
                     return file, root != self.folder
                 continue
-            if file.is_file():
+            if gb_drive_probe(file.is_file, False):
                 return file, root != self.folder
         return None, False
 
