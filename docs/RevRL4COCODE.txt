@@ -18965,7 +18965,7 @@ def reuse_generated_output_slot(parent, relative, identity, *, prefix="", preser
 # Copy your current performance values here if they differ.
 # These settings leave the routing plan and 100-group checkpoint keys intact.
 _GB_RUNTIME_TUNING = {
-    "workers": globals().get("GB_ROUTING_WORKERS", 12),
+    "workers": globals().get("GB_ROUTING_WORKERS", max(12, __import__("os").cpu_count() or 1)),  # Capped at the CPU count later.
     "cache_io_workers": 12,  # Replace the earlier six-reader setting on resume.
     "query_inventory": True,  # Directory-key lookups avoid repeated Drive file probes.
     "reserve_prefetch": 4,  # Read cache bytes for a few upcoming reserves; no routing.
@@ -19133,6 +19133,9 @@ TEST_ORIGIN_LIMIT = 20
 TIME_INTERVAL_MIN = 30
 PT_DEPARTURE_TIME_WINDOW_MIN = 10
 MATRIX_ORIGIN_BATCH_SIZE = 155
+import os
+from concurrent.futures import ThreadPoolExecutor
+R5_MATRIX_THREADS = max(1, os.cpu_count() or 1)  # Parallel R5 origin threads; travel times are unchanged.
 FALLBACK_TO_SINGLE_ORIGIN = True
 RESUME_COMPLETED_BATCHES = True
 WRITE_CONSOLIDATED_MATRIX_CSV = False
@@ -19523,6 +19526,21 @@ def e_normalize(raw, origins, destinations):
     return complete.merge(raw,on=["origin_id","destination_id"],how="left",validate="one_to_one")
 
 
+def e_parallel_matrix(r5py, network, origins, destinations, options):
+    # r5py 1.x routes the origins of one TravelTimeMatrix call one after another
+    # on a single thread. Each origin is routed independently, so splitting the
+    # origins across threads gives the same travel times while using more cores.
+    workers = max(1, min(R5_MATRIX_THREADS, len(origins)))
+    if workers == 1:
+        return pd.DataFrame(r5py.TravelTimeMatrix(network,origins=origins,destinations=destinations,**options))
+    def compute(part):
+        return pd.DataFrame(r5py.TravelTimeMatrix(network,origins=part.copy(),destinations=destinations.copy(),**dict(options)))
+    parts = [origins.iloc[index::workers] for index in range(workers)]
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="r5-matrix") as pool:
+        frames = list(pool.map(compute, parts))
+    return pd.concat(frames, ignore_index=True)
+
+
 def e_route_call(r5py, network, points, origins, destinations, mode, departure, monitor):
     if not origins or not destinations:
         return e_normalize(pd.DataFrame(columns=["origin_id","destination_id","minutes"]),origins,destinations)
@@ -19530,7 +19548,7 @@ def e_route_call(r5py, network, points, origins, destinations, mode, departure, 
     monitor.calls += 1
     options = e_matrix_options(r5py,mode,departure)
     if hasattr(r5py,"TravelTimeMatrix"):
-        raw = r5py.TravelTimeMatrix(network,origins=a,destinations=b,**options)
+        raw = e_parallel_matrix(r5py,network,a,b,options)
     elif hasattr(r5py,"TravelTimeMatrixComputer"):
         raw = r5py.TravelTimeMatrixComputer(network,origins=a,destinations=b,**options).compute_travel_times()
     else:
@@ -22113,6 +22131,9 @@ GA_RUN_FULL_SCREEN = True
 GA_TEST_MAX_CANDIDATES = 500
 GA_MAX_ALTERNATIVES_PER_OD_WINDOW = 3  # Shared across ALL carriers; per OD/window.
 GA_MATRIX_ORIGIN_BATCH_SIZE = 32
+import os
+from concurrent.futures import ThreadPoolExecutor
+GA_R5_MATRIX_THREADS = max(1, os.cpu_count() or 1)  # Parallel R5 origin threads; travel times are unchanged.
 GA_SINGLE_ORIGIN_RETRY = True
 GA_REUSE_ORIGIN_CACHE = True
 GA_REUSE_COMPLETED_WAVES = True
@@ -22405,6 +22426,21 @@ def ga_normalize(raw, origins, destinations):
     return complete.merge(raw,on=["origin_id","destination_id"],how="left",validate="one_to_one")
 
 
+def ga_parallel_matrix(r5py, network, origins, destinations, options):
+    # r5py 1.x routes the origins of one TravelTimeMatrix call one after another
+    # on a single thread. Each origin is routed independently, so splitting the
+    # origins across threads gives the same travel times while using more cores.
+    workers = max(1, min(GA_R5_MATRIX_THREADS, len(origins)))
+    if workers == 1:
+        return pd.DataFrame(r5py.TravelTimeMatrix(network,origins=origins,destinations=destinations,**options))
+    def compute(part):
+        return pd.DataFrame(r5py.TravelTimeMatrix(network,origins=part.copy(),destinations=destinations.copy(),**dict(options)))
+    parts = [origins.iloc[index::workers] for index in range(workers)]
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="r5-matrix") as pool:
+        frames = list(pool.map(compute, parts))
+    return pd.concat(frames, ignore_index=True)
+
+
 def ga_route_call(r5py, network, points, origins, destinations, mode, departure, monitor):
     if not origins or not destinations:
         return ga_normalize(pd.DataFrame(columns=["origin_id","destination_id","minutes"]),origins,destinations)
@@ -22412,7 +22448,7 @@ def ga_route_call(r5py, network, points, origins, destinations, mode, departure,
     monitor.calls += 1
     options = ga_matrix_options(r5py,mode,departure)
     if hasattr(r5py,"TravelTimeMatrix"):
-        raw = r5py.TravelTimeMatrix(network,origins=a,destinations=b,**options)
+        raw = ga_parallel_matrix(r5py,network,a,b,options)
     elif hasattr(r5py,"TravelTimeMatrixComputer"):
         raw = r5py.TravelTimeMatrixComputer(network,origins=a,destinations=b,**options).compute_travel_times()
     else:
