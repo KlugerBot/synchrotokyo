@@ -8963,7 +8963,7 @@ AUTO_BENCHMARK_WORKERS = False
 BENCHMARK_OUTPUT_BATCH_SIZES = (25, 50, 100)
 # Request four native routing workers; reduce concurrency for a single CPU or
 # insufficient memory headroom. This is concurrency, never demand sampling.
-MAX_ROAD_WORKERS = 4  # Matches the latest user run; CPU/memory guards still apply.
+MAX_ROAD_WORKERS = 10  # Road routing workers; CPU/memory guards still apply.
 BENCHMARK_ORIGINS = 4
 CACHE_PACK_ORIGINS = 10
 ROAD_SNAP_SEARCH_RADIUS_M = 1600.0
@@ -14691,7 +14691,7 @@ def road_parallel_memory_ok(kernel, jpype):
 
 def road_worker_limit(kernel, jpype, announce=False):
     require(isinstance(MAX_ROAD_WORKERS, int) and not isinstance(MAX_ROAD_WORKERS, bool)
-        and 1 <= MAX_ROAD_WORKERS <= 5, "MAX_ROAD_WORKERS must be an integer in 1..5")
+        and 1 <= MAX_ROAD_WORKERS <= 10, "MAX_ROAD_WORKERS must be an integer in 1..10")
     limit = min(MAX_ROAD_WORKERS, road_available_cpus())
     okay, reason = road_parallel_memory_ok(kernel, jpype)
     if not okay and int(kernel.activeSearches.get()) == 0:
@@ -16548,7 +16548,7 @@ DC_RESUME = True
 DC_WRITE_CONSOLIDATED_ROUTE_CSV = False
 DC_AUTO_INSTALL_DUCKDB = True
 DC_LOCAL_WORK_DIR = None  # Colab local disk, never the mounted Drive.
-DC_WORKERS = 4  # Independent reconstruction PROCESSES; change this line.
+DC_WORKERS = 10  # Independent reconstruction PROCESSES; change this line.
 DC_THREADS = 1  # Coordinator DuckDB threads; separate from reconstruction workers.
 DC_PARQUET_ROW_GROUP_SIZE = 4096
 DC_WORKER_START_TIMEOUT_SECONDS = 180
@@ -18981,7 +18981,7 @@ def reuse_generated_output_slot(parent, relative, identity, *, prefix="", preser
 # Copy your current performance values here if they differ.
 # These settings leave the routing plan and 100-group checkpoint keys intact.
 _GB_RUNTIME_TUNING = {
-    "workers": globals().get("GB_ROUTING_WORKERS", max(12, __import__("os").cpu_count() or 1)),  # Capped at the CPU count later.
+    "workers": globals().get("GB_ROUTING_WORKERS", 10),  # 2C.4 routing workers; capped at the CPU count later.
     "cache_io_workers": 12,  # Replace the earlier six-reader setting on resume.
     "query_inventory": True,  # Directory-key lookups avoid repeated Drive file probes.
     "reserve_prefetch": 4,  # Read cache bytes for a few upcoming reserves; no routing.
@@ -19151,7 +19151,7 @@ PT_DEPARTURE_TIME_WINDOW_MIN = 10
 MATRIX_ORIGIN_BATCH_SIZE = 155
 import os
 from concurrent.futures import ThreadPoolExecutor
-R5_MATRIX_THREADS = max(1, os.cpu_count() or 1)  # Parallel R5 origin threads; travel times are unchanged.
+R5_MATRIX_THREADS = 10  # Parallel R5 origin threads (2C.1); travel times are unchanged.
 FALLBACK_TO_SINGLE_ORIGIN = True
 RESUME_COMPLETED_BATCHES = True
 WRITE_CONSOLIDATED_MATRIX_CSV = False
@@ -22149,7 +22149,7 @@ GA_MAX_ALTERNATIVES_PER_OD_WINDOW = 3  # Shared across ALL carriers; per OD/wind
 GA_MATRIX_ORIGIN_BATCH_SIZE = 32
 import os
 from concurrent.futures import ThreadPoolExecutor
-GA_R5_MATRIX_THREADS = max(1, os.cpu_count() or 1)  # Parallel R5 origin threads; travel times are unchanged.
+GA_R5_MATRIX_THREADS = 10  # Parallel R5 origin threads (2C.3); travel times are unchanged.
 GA_SINGLE_ORIGIN_RETRY = True
 GA_REUSE_ORIGIN_CACHE = True
 GA_REUSE_COMPLETED_WAVES = True

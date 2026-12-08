@@ -127,7 +127,7 @@ def reuse_generated_output_slot(parent, relative, identity, *, prefix="", preser
 # Copy your current performance values here if they differ.
 # These settings leave the routing plan and 100-group checkpoint keys intact.
 _GB_RUNTIME_TUNING = {
-    "workers": globals().get("GB_ROUTING_WORKERS", max(12, __import__("os").cpu_count() or 1)),  # Capped at the CPU count later.
+    "workers": globals().get("GB_ROUTING_WORKERS", 10),  # 2C.4 routing workers; capped at the CPU count later.
     "cache_io_workers": 12,  # Replace the earlier six-reader setting on resume.
     "query_inventory": True,  # Directory-key lookups avoid repeated Drive file probes.
     "reserve_prefetch": 4,  # Read cache bytes for a few upcoming reserves; no routing.
@@ -297,7 +297,7 @@ PT_DEPARTURE_TIME_WINDOW_MIN = 10
 MATRIX_ORIGIN_BATCH_SIZE = 155
 import os
 from concurrent.futures import ThreadPoolExecutor
-R5_MATRIX_THREADS = max(1, os.cpu_count() or 1)  # Parallel R5 origin threads; travel times are unchanged.
+R5_MATRIX_THREADS = 10  # Parallel R5 origin threads (2C.1); travel times are unchanged.
 FALLBACK_TO_SINGLE_ORIGIN = True
 RESUME_COMPLETED_BATCHES = True
 WRITE_CONSOLIDATED_MATRIX_CSV = False
@@ -3295,7 +3295,7 @@ GA_MAX_ALTERNATIVES_PER_OD_WINDOW = 3  # Shared across ALL carriers; per OD/wind
 GA_MATRIX_ORIGIN_BATCH_SIZE = 32
 import os
 from concurrent.futures import ThreadPoolExecutor
-GA_R5_MATRIX_THREADS = max(1, os.cpu_count() or 1)  # Parallel R5 origin threads; travel times are unchanged.
+GA_R5_MATRIX_THREADS = 10  # Parallel R5 origin threads (2C.3); travel times are unchanged.
 GA_SINGLE_ORIGIN_RETRY = True
 GA_REUSE_ORIGIN_CACHE = True
 GA_REUSE_COMPLETED_WAVES = True
