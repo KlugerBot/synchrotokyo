@@ -1,0 +1,4164 @@
+# Step 3 · Construct parcel journeys and record resource use
+# Copied from docs/RevRL4COCODE.txt, lines 57408-61567 (two-size PUDO capacity + PUDO share note).
+# Paste into the Colab cell for Step 3, replacing the old Step 3 code. Run after Setup, Step 1 and Step 2.
+
+STEP3_POOLS = {}
+BUILD_STEP3_MAP = False  # Turn on only when a map is needed.
+for _screening_arm in SCREENING_ARMS:
+    select_screening_arm(_screening_arm)
+    for _journey_arm in ("Baseline", "RL4CO"):
+        print(f"Step 3 pool: {_screening_arm} screening / {_journey_arm} beam", flush=True)
+        _tokyo_cbd_run_block('Step 3 · Construct parcel journeys and record resource use', '''# ============================================================
+# STEP 3 — BUILD PARCEL-FEASIBLE JOURNEYS AND RESOURCE INCIDENCE
+# GOOGLE COLAB / GOOGLE DRIVE VERSION — CBD / EXACT-RELEASE V7
+# ============================================================
+#
+# Authoritative workflow position:
+#   Step 1 — Build network
+#   Step 2 — Generate and validate route candidates
+#   Step 3 — Check parcel-flow feasibility and create journey/resource data
+#   Step 4 — Allocate parcel quantities and enforce shared capacities
+#   Step 5 — Compare scenarios
+#
+# This script DOES:
+#   1. Split carrier-specific daily OD demand evenly across 20 release epochs
+#      from 07:00 through 16:30.
+#   2. Convert the final Step 2 route pool into admissible elementary parcel
+#      movements under the approved vehicle/passenger role rules.
+#   3. Compose complete same-day journeys, safe partial journeys, and
+#      no-dispatch alternatives.
+#   4. Enforce temporal and structural feasibility at candidate-generation
+#      level, including the 17:00 transport-arrival cutoff.
+#   5. Classify complete journeys as within four hours or late same-day.
+#   6. Write node-occupancy, PT-segment-use, and vehicle-use incidence rows
+#      for Step 4 capacity constraints.
+#   7. Write S1-S8 eligibility flags. The 10%, 15%, and 20% multimodal shares
+#      remain Step 4 allocation targets, not Step 3 forced quantities.
+#
+# This script DOES NOT:
+#   - solve the MILP or NSGA model;
+#   - assign aggregate parcel quantities to competing journeys;
+#   - enforce aggregate PUDO, hub, PT, or fleet competition across cohorts;
+#   - invent passenger departures after the Step 2 schedule;
+#   - simulate Day 2.
+#
+# Important implementation note:
+#   Step 2M contains no walk-only Hub-PUDO route library. For the approved
+#   conditional passenger Hub<->PUDO movement, this script derives a
+#   symmetric synthetic on-demand passenger-walk connectors from Step 2
+#   conventional Hub-PUDO road-network distances <= 300 m and walking times
+#   <= 10 min. This is a road-network proxy for walking, not a straight-line
+#   shortcut. The approximation is explicit and audited.
+# ============================================================
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta
+from hashlib import sha256
+from pathlib import Path
+from typing import Any, Iterable
+import gc
+import json
+import math
+import re
+import subprocess
+import sys
+import time as time_module
+
+import numpy as np
+import pandas as pd
+
+
+# ============================================================
+# 0. OPTIONAL PACKAGE INSTALLATION
+# ============================================================
+
+AUTO_INSTALL_MISSING_PACKAGES = True
+
+
+# TRUCK/VAN operating periods only. Legacy road_release_id is the period key.
+OP_ROAD_PERIODS = {"ROAD_RELEASE_0800": (8, 12), "ROAD_RELEASE_1400": (14, 16)}
+OP_ROAD_SCHEMA = "ROAD_OD_OPERATING_PERIOD_V1"
+
+
+def op_clock(value):
+    import pandas as pd
+    stamp = pd.Timestamp(value)
+    if pd.isna(stamp): raise ValueError("Missing operating-period clock")
+    return stamp.tz_localize("Asia/Tokyo") if stamp.tzinfo is None else stamp.tz_convert("Asia/Tokyo")
+
+
+def op_bounds(service_date, period_id):
+    import pandas as pd
+    if period_id not in OP_ROAD_PERIODS: raise ValueError("Unknown road operating period: " + str(period_id))
+    day = op_clock(service_date).normalize()
+    start, end = OP_ROAD_PERIODS[period_id]
+    return day + pd.Timedelta(hours=start), day + pd.Timedelta(hours=end)
+
+
+def op_at_departure(service_date, departure, period_id=None):
+    actual = op_clock(departure)
+    for key in ([period_id] if period_id is not None else OP_ROAD_PERIODS):
+        begin, end = op_bounds(service_date, key)
+        if begin <= actual < end: return key, begin, end
+    raise ValueError("Road departure is outside 08:00-12:00 and 14:00-16:00")
+
+
+def op_validate_road_rows(rows, service_date):
+    for row in rows.itertuples(index=False):
+        begin, end = op_bounds(service_date, row.road_release_id)
+        departure, arrival = op_clock(row.road_departure_datetime), op_clock(row.road_arrival_datetime)
+        if not (begin <= departure <= arrival < end):
+            raise ValueError("Road trip must depart and arrive within its operating period; arrival is strict: " + str(row.road_release_id))
+
+
+def op_add_period_columns(rows, service_date):
+    result = rows.copy()
+    result["road_period_start_datetime"] = result.road_release_id.map(lambda key: op_bounds(service_date, key)[0].isoformat())
+    result["road_period_end_datetime"] = result.road_release_id.map(lambda key: op_bounds(service_date, key)[1].isoformat())
+    result["road_period_arrival_end_exclusive"] = True
+    return result
+
+
+def _ensure_package(import_name: str, pip_name: str | None = None) -> None:
+    try:
+        __import__(import_name)
+    except ImportError:
+        if not AUTO_INSTALL_MISSING_PACKAGES:
+            raise
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--quiet",
+                pip_name or import_name,
+            ],
+            check=True,
+        )
+
+
+_ensure_package("pyarrow")
+_ensure_package("duckdb")
+
+import duckdb  # noqa: E402
+
+
+# ============================================================
+# 1. GOOGLE DRIVE AND PATHS
+# ============================================================
+
+PROJECT_FOLDER_NAME = "PhDStage1Colab"
+
+try:
+    from google.colab import drive
+
+    if "STEP2_TEST_PROJECT_ROOT" not in globals() and not Path("/content/drive/MyDrive").exists():
+        drive.mount("/content/drive")
+except Exception:
+    pass
+
+BASE_DIR = Path(globals().get("STEP2_TEST_PROJECT_ROOT", Path("/content/drive/MyDrive") / PROJECT_FOLDER_NAME))
+OUTPUT_DATA_DIR = BASE_DIR / "4. Output Data"
+
+# Authoritative raw demand / logistics inputs.
+# The resolver searches common project locations and then the whole project.
+OD_INPUT_FILENAME = "3. ODWithPopulationDensityRev.csv"
+UNIFORMED_NODES_FILENAME = "4. UniformedLSPandPUDONodes.csv"
+OFFICE_CLUSTERS_FILENAME = "2. OfficeClustersGroupingListRev.csv"
+PUDO_CLUSTERS_FILENAME = "2. PUDOClustersGroupingListRev.csv"
+
+# Existing Step 2A files are optional but preferred because they preserve the
+# exact cluster-to-physical-node mapping used to generate the Step 2 routes.
+STEP2A_DETAIL_DIR = OUTPUT_DATA_DIR / "Step2APhysicalRoutingInputs"
+PHYSICAL_NODES_PATH = STEP2A_DETAIL_DIR / "Step2APhysicalLogisticsNodes.csv"
+ENDPOINT_MAPPING_PATH = STEP2A_DETAIL_DIR / "Step2AEndpointFacilityMapping.csv"
+
+PT_ACCESS_LINKS_PATH = OUTPUT_DATA_DIR / "2. LogisticsPTAccessLinks.csv"
+
+STEP2M_DIR = OUTPUT_DATA_DIR / "Step2MFinalRouteGeneration"
+STEP2M_ROUTES_PATH = STEP2M_DIR / "Step2MFinalRoutes.csv"
+STEP2M_LEGS_PATH = STEP2M_DIR / "Step2MFinalRouteLegs.csv"
+STEP2M_PT_SEGMENTS_PATH = STEP2M_DIR / "Step2MFinalPTTripSegments.csv"
+
+STEP3_USE_RL4CO = _journey_arm == "RL4CO"
+STEP3_TRAIN_COHORTS = 96
+STEP3_TRAIN_ROUTE_POOL_OVERRIDE = None  # Optional certified historical 2M manifest for replay.
+STEP3_ARCHIVE_LEGACY_V7 = True  # Preserve only obsolete RL4CO/RL4CO V7/160 outputs before V8/256.
+STEP3_TEST_ROOT = BASE_DIR / STEP2_TEST_FOLDER
+OUT_ROOT_DIR = STEP3_TEST_ROOT / "Step3ParcelFeasibility" / ("" if _screening_arm == _journey_arm else _journey_arm)
+
+
+# ============================================================
+# 2. RUN CONTROLS
+# ============================================================
+
+# Start with False. Test outputs are isolated from production outputs.
+RUN_FULL_PRODUCTION = STEP2_TEST_FULL_RUN
+
+# Number of positive OD-company groups in test mode. Each group has 20 cohorts.
+TEST_MAX_OD_COMPANY_GROUPS = None  # All groups in the active Step 2 pilot.
+
+# Deterministic test selection combines broad strata with groups that have a
+# structural passenger-PT chain opportunity under the current movement graph.
+TEST_SAMPLE_MODE = "STRATIFIED_PLUS_MULTIMODAL"
+TEST_TARGET_MULTIMODAL_GROUPS = 3
+
+# True deletes only the active run folder (TEST or PRODUCTION). A test rerun
+# can never delete or overwrite certified production outputs.
+FORCE_RERUN = False  # Resume verified checkpoints; use True only for an intentional fresh run.
+
+# Number of OD-company groups written to each output part.
+GROUPS_PER_PART = 10
+
+# Optional runtime guard. None means no guard.
+MAX_RUNTIME_HOURS: float | None = None
+
+# Write convenience CSVs only for small test runs. Parquet remains authoritative.
+WRITE_TEST_CSV_COPIES = True
+
+STRICT_AUDIT = True
+
+
+# Run-specific output namespace. Step 4 must consume only a certified
+# PRODUCTION folder, never the TEST folder.
+RUN_MODE_LABEL = "PRODUCTION" if RUN_FULL_PRODUCTION else "TEST"
+RUN_OUT_DIR = OUT_ROOT_DIR / RUN_MODE_LABEL
+OUT_DIR = RUN_OUT_DIR
+OUTPUT_SUFFIX = "" if RUN_FULL_PRODUCTION else "_TEST"
+
+
+def run_output_path(filename: str) -> Path:
+    path = Path(filename)
+    return RUN_OUT_DIR / f"{path.stem}{OUTPUT_SUFFIX}{path.suffix}"
+
+
+PARTS_DIR = RUN_OUT_DIR / "parts"
+JOURNEY_PARTS_DIR = PARTS_DIR / "journeys"
+MOVEMENT_USE_PARTS_DIR = PARTS_DIR / "journey_movements"
+NODE_OCCUPANCY_PARTS_DIR = PARTS_DIR / "node_occupancy"
+PT_USE_PARTS_DIR = PARTS_DIR / "pt_segment_use"
+VEHICLE_USE_PARTS_DIR = PARTS_DIR / "vehicle_use"
+GROUP_MARKERS_DIR = PARTS_DIR / "group_markers"
+
+OUT_COHORTS = run_output_path("Step3AParcelCohorts.parquet")
+OUT_NODE_ELIGIBILITY = run_output_path("Step3BNodeEligibility.csv")
+OUT_ENDPOINT_MAPPING = run_output_path("Step3BClusterFacilityMapping.csv")
+OUT_MOVEMENT_LIBRARY = run_output_path("Step3CMovementLibrary.parquet")
+OUT_MOVEMENT_ROUTE_AUDIT = run_output_path("Step3CMovementRouteAudit.csv")
+OUT_FLEET = run_output_path("Step3Fleet.csv")
+OUT_GROUP_SELECTION = run_output_path("Step3RunGroupSelection.csv")
+
+OUT_JOURNEYS = run_output_path("Step3FeasibleJourneys.parquet")
+OUT_JOURNEY_MOVEMENTS = run_output_path("Step3JourneyMovements.parquet")
+OUT_NODE_OCCUPANCY = run_output_path("Step3NodeOccupancyCoefficients.parquet")
+OUT_PT_USE = run_output_path("Step3PTSegmentUseCoefficients.parquet")
+OUT_VEHICLE_USE = run_output_path("Step3VehicleUseCoefficients.parquet")
+OUT_AUDIT = run_output_path("Step3Audit.csv")
+OUT_MANIFEST = run_output_path("Step3Manifest.json")
+OUT_PROCESSED_GROUPS = run_output_path("Step3ProcessedGroups.csv")
+
+# This root-level certificate is created only after every production group is
+# processed and every strict audit passes. Step 4 should require this file.
+OUT_FULL_PRODUCTION_CERTIFICATION = (
+    OUT_ROOT_DIR / "Step3FullProductionCertification.json"
+)
+
+
+# ============================================================
+# 3. AUTHORITATIVE STEP 3 PARAMETERS
+# ============================================================
+
+SERVICE_DATE = "2025-03-12"
+RELEASE_START = "07:00:00"
+RELEASE_END_EXCLUSIVE = "17:00:00"
+RELEASE_INTERVAL_MIN = 30
+EXPECTED_RELEASE_EPOCHS = 20
+TRANSPORT_ARRIVAL_CUTOFF = "17:00:00"
+
+EXPRESS_SERVICE_HOURS = 4
+PUDO_HANDLING_MIN = 15.0
+HUB_HANDLING_MIN = 40.0
+FINAL_PUDO_COLLECTION_MIN = 15.0
+
+# Approved nearby passenger Hub<->PUDO rule.
+NEARBY_WALK_MAX_NETWORK_DISTANCE_M = 300.0
+NEARBY_WALK_MAX_TIME_MIN = 10.0
+PASSENGER_WALK_SPEED_KMH = 4.8
+MIN_NEARBY_WALK_DURATION_MIN = 1.0
+
+# Approved vehicle and PT capacities.
+VAN_CAPACITY = 707.0
+TRUCK_CAPACITY = 5_105.0
+BUS_SEGMENT_CAPACITY = 10.0
+TRAIN_SEGMENT_CAPACITY = 200.0
+
+MULTIMODAL_STATION_PUDO_CAPACITY = 240.0
+MULTIMODAL_NONSTATION_PUDO_CAPACITY = 96.0
+HUB_CAPACITY = 477_105.0
+
+# PUDO DESTINATION SHARE (planned soft target; NOT yet applied in this code).
+# Source: Eltex, "Tsuushin hanbai / shouhisha chousa 2023" (通信販売・消費者調査2023),
+#   published 2023-12-21:
+#   https://dc.eltex.co.jp/tsuhan-ec-system-guide/research/20231221
+#   Online survey of 600 respondents nationwide, 2-5 December 2023.
+#   11.8% of respondents use parcel lockers such as PUDO (multiple answers allowed).
+#   This is a share of users, not a measured share of parcels.
+# Planned use: a soft target of about 10% of daily parcels on ODs ending at HH_n
+#   (about 100,194 of 1,001,935 parcels/day). If PUDO capacity cannot absorb it,
+#   PUDOs used at full capacity is acceptable and the remainder stays unmet.
+# This is separate from multimodal_target_share in SCENARIOS (10/15/20% PT share).
+
+# Fleet sizing: one-third of daily demand is the sizing basis only.
+FLEET_SIZING_SHARE = 1.0 / 3.0
+FLEET_VAN_SHARE = 2.0 / 3.0
+FLEET_TRUCK_SHARE = 1.0 / 3.0
+
+# Road routes use only their exact saved departures.
+# This legacy grid applies only to the explicitly synthetic on-demand walk proxy.
+CONVENTIONAL_DISPATCH_INTERVAL_MIN = 30
+
+# Candidate-search controls. These limit candidate explosion; they do not
+# allocate demand. Increase only after a successful test.
+MAX_MOVEMENTS_PER_JOURNEY = 3
+MAX_COMPLETE_JOURNEYS_PER_COHORT = 5
+MAX_PARTIAL_JOURNEYS_PER_COHORT = 2
+MAX_NO_DISPATCH_OPTIONS_PER_COHORT = 1
+MAX_EARLIEST_FIXED_OPTIONS_PER_DESTINATION = 3
+MAX_FLEXIBLE_EXPANSIONS_PER_STATE = 30
+BEAM_WIDTH_PER_DEPTH = 80
+
+# Passenger custody rule:
+#   - at most one continuous custody block;
+#   - at most one core PUDO-PUDO PT movement in that block;
+#   - optional nearby walk connector before and/or after that PT movement.
+MAX_PASSENGER_PT_COMPONENTS = 1
+
+CONVENTIONAL_ROUTE_TYPE = "CONVENTIONAL_ROAD"
+MULTIMODAL_ROUTE_TYPE = "MULTIMODAL_PT"
+
+ACTIVE_CARRIERS = {
+    "YAMATO": {
+        "demand_column": "daily_parcels_yamato",
+        "company": "Yamato Transport",
+    },
+    "SAGAWA": {
+        "demand_column": "daily_parcels_sagawa",
+        "company": "Sagawa Express",
+    },
+    "JPPOST": {
+        "demand_column": "daily_parcels_jppost",
+        "company": "Japan Post",
+    },
+}
+
+SCENARIOS = {
+    "S1": {
+        "access_regime": "A_COMPANY_HUBS_SHARED_PUDOS",
+        "allow_multimodal": False,
+        "multimodal_target_share": 0.00,
+    },
+    "S2": {
+        "access_regime": "B_SHARED_HUBS_SHARED_PUDOS",
+        "allow_multimodal": False,
+        "multimodal_target_share": 0.00,
+    },
+    "S3": {
+        "access_regime": "A_COMPANY_HUBS_SHARED_PUDOS",
+        "allow_multimodal": True,
+        "multimodal_target_share": 0.10,
+    },
+    "S4": {
+        "access_regime": "B_SHARED_HUBS_SHARED_PUDOS",
+        "allow_multimodal": True,
+        "multimodal_target_share": 0.10,
+    },
+    "S5": {
+        "access_regime": "A_COMPANY_HUBS_SHARED_PUDOS",
+        "allow_multimodal": True,
+        "multimodal_target_share": 0.15,
+    },
+    "S6": {
+        "access_regime": "B_SHARED_HUBS_SHARED_PUDOS",
+        "allow_multimodal": True,
+        "multimodal_target_share": 0.15,
+    },
+    "S7": {
+        "access_regime": "A_COMPANY_HUBS_SHARED_PUDOS",
+        "allow_multimodal": True,
+        "multimodal_target_share": 0.20,
+    },
+    "S8": {
+        "access_regime": "B_SHARED_HUBS_SHARED_PUDOS",
+        "allow_multimodal": True,
+        "multimodal_target_share": 0.20,
+    },
+}
+
+
+# ============================================================
+# 4. GENERAL HELPERS
+# ============================================================
+
+
+def banner(text: str) -> None:
+    print("\\n" + "=" * 76)
+    print(text)
+    print("=" * 76)
+
+
+def norm_col(value: Any) -> str:
+    return re.sub(r"_+", "_", re.sub(r"[^a-z0-9]+", "_", str(value).strip().lower())).strip("_")
+
+
+def standardize_columns(table: pd.DataFrame) -> pd.DataFrame:
+    output = table.copy()
+    output.columns = [norm_col(column) for column in output.columns]
+    return output
+
+
+def clean_text(value: Any) -> str:
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    if text.lower() in {"nan", "none", "null", "<na>"}:
+        return ""
+    if re.fullmatch(r"[-+]?\\d+\\.0", text):
+        return text[:-2]
+    return text
+
+
+def normalize_company(value: Any) -> str:
+    text = clean_text(value).lower()
+    token = re.sub(r"[^a-z0-9]+", "", text)
+
+    if any(x in token for x in ["yamato", "kuronekoyamato"]):
+        return "Yamato Transport"
+    if any(x in token for x in ["sagawa"]):
+        return "Sagawa Express"
+    if any(x in token for x in ["japanpost", "jppost", "nihonyubin"]):
+        return "Japan Post"
+    return clean_text(value)
+
+
+def normalize_node_type(value: Any) -> str:
+    text = clean_text(value).lower()
+    if "pudo" in text or "locker" in text:
+        return "PUDO"
+    if "hub" in text or "office" in text or text.startswith("lsp"):
+        return "HUB"
+    return "UNKNOWN"
+
+
+def normalize_mode(value: Any) -> str:
+    text = clean_text(value).upper()
+    if any(token in text for token in ["TRAIN", "RAIL", "SUBWAY", "TRAM", "MONORAIL"]):
+        return "TRAIN"
+    if "BUS" in text:
+        return "BUS"
+    if "WALK" in text:
+        return "WALK"
+    if any(token in text for token in ["ROAD", "CAR", "TRUCK", "DRIVE"]):
+        return "ROAD"
+    return "UNKNOWN"
+
+
+def parse_bool(value: Any, default: bool = False) -> bool:
+    text = clean_text(value).lower()
+    if text in {"true", "1", "yes", "y", "t"}:
+        return True
+    if text in {"false", "0", "no", "n", "f"}:
+        return False
+    return default
+
+
+def require_file(path: Path, label: str) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} not found:\\n{path}")
+
+
+def require_columns(table: pd.DataFrame, columns: Iterable[str], label: str) -> None:
+    missing = set(columns) - set(table.columns)
+    if missing:
+        raise KeyError(f"{label} is missing required columns:\\n{sorted(missing)}")
+
+
+def read_csv_flexible(path: Path) -> pd.DataFrame:
+    require_file(path, path.name)
+    for encoding in ("utf-8-sig", "utf-8", "cp932"):
+        try:
+            return standardize_columns(
+                pd.read_csv(path, encoding=encoding, low_memory=False)
+            )
+        except UnicodeDecodeError:
+            continue
+    raise UnicodeError(f"Could not decode CSV:\\n{path}")
+
+
+
+def normalize_demand_cluster(value: Any, endpoint_type: Any = "") -> str:
+    """Normalize abstract demand-zone IDs without treating them as facilities."""
+
+    raw = clean_text(value)
+    endpoint_type_text = clean_text(endpoint_type).lower()
+
+    if raw == "":
+        return ""
+
+    # Office demand zones.
+    if endpoint_type_text in {"office", "offc", "office_cluster"} or raw.upper().startswith("OFFC"):
+        match = re.search(r"\\d+", raw)
+        return f"OFFC_{int(match.group())}" if match else raw.upper()
+
+    # Residential/PUDO demand zones. HH_x is the canonical demand-zone ID.
+    if (
+        endpoint_type_text in {"pudo", "household", "residential", "hh"}
+        or raw.upper().startswith("HH")
+        or raw.upper().startswith("PUDO_CLUSTER")
+    ):
+        match = re.search(r"\\d+", raw)
+        return f"HH_{int(match.group())}" if match else raw.upper()
+
+    return raw
+
+
+def discover_project_file(filename: str) -> Path:
+    """Find one named source file under the project without guessing its folder."""
+
+    preferred = [
+        OUTPUT_DATA_DIR / filename,
+        BASE_DIR / filename,
+        BASE_DIR / "1. Input Data" / filename,
+        BASE_DIR / "2. Input Data" / filename,
+        BASE_DIR / "Input Data" / filename,
+    ]
+
+    for candidate in preferred:
+        if candidate.is_file():
+            return candidate
+
+    matches = sorted(
+        path
+        for path in BASE_DIR.rglob(filename)
+        if OUT_DIR not in path.parents
+    )
+
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise FileNotFoundError(
+            f"Required project file was not found: {filename}\\n"
+            f"Searched under: {BASE_DIR}"
+        )
+
+    raise RuntimeError(
+        f"Multiple copies of {filename} were found. Keep one authoritative copy "
+        "or set an explicit path:\\n"
+        + "\\n".join(f"  - {path}" for path in matches)
+    )
+
+
+def first_existing_column(table: pd.DataFrame, candidates: Iterable[str]) -> str | None:
+    for candidate in candidates:
+        normalized = norm_col(candidate)
+        if normalized in table.columns:
+            return normalized
+    return None
+
+
+def require_first_existing_column(
+    table: pd.DataFrame,
+    candidates: Iterable[str],
+    label: str,
+) -> str:
+    column = first_existing_column(table, candidates)
+    if column is None:
+        raise KeyError(
+            f"Could not find {label}. Tried: {list(candidates)}\\n"
+            f"Available columns: {list(table.columns)}"
+        )
+    return column
+
+
+def safe_numeric(series: pd.Series, default: float = np.nan) -> pd.Series:
+    output = pd.to_numeric(series, errors="coerce")
+    if not math.isnan(default):
+        output = output.fillna(default)
+    return output
+
+
+_TIME_ONLY_PATTERN = re.compile(
+    r"^(?P<hour>\\d{1,3}):(?P<minute>\\d{2})(?::(?P<second>\\d{2}(?:\\.\\d+)?))?$"
+)
+_DATE_PREFIX_PATTERN = re.compile(r"^\\d{4}-\\d{2}-\\d{2}(?:[ T]|$)")
+
+
+def parse_service_datetime_value(
+    value: Any,
+    service_date: Any = SERVICE_DATE,
+) -> pd.Timestamp:
+    """Parse full datetimes or GTFS-style time-only values deterministically.
+
+    Time-only strings are attached to the declared service date. Hours >= 24
+    are supported and roll into the following calendar day. The current system
+    date is never used.
+    """
+
+    if value is None:
+        return pd.NaT
+    try:
+        if pd.isna(value):
+            return pd.NaT
+    except (TypeError, ValueError):
+        pass
+
+    if isinstance(value, (pd.Timestamp, datetime)):
+        timestamp = pd.Timestamp(value)
+        if timestamp.tzinfo is not None:
+            timestamp = timestamp.tz_convert("Asia/Tokyo").tz_localize(None)
+        return timestamp
+
+    text_value = clean_text(value)
+    if not text_value:
+        return pd.NaT
+
+    if _DATE_PREFIX_PATTERN.match(text_value):
+        timestamp = pd.to_datetime(text_value, errors="coerce")
+        if pd.isna(timestamp):
+            return pd.NaT
+        timestamp = pd.Timestamp(timestamp)
+        if timestamp.tzinfo is not None:
+            timestamp = timestamp.tz_convert("Asia/Tokyo").tz_localize(None)
+        return timestamp
+
+    match = _TIME_ONLY_PATTERN.match(text_value)
+    if match:
+        hour = int(match.group("hour"))
+        minute = int(match.group("minute"))
+        second = float(match.group("second") or 0.0)
+        if minute >= 60 or second >= 60:
+            return pd.NaT
+        base = pd.Timestamp(clean_text(service_date) or SERVICE_DATE).normalize()
+        return base + pd.Timedelta(hours=hour, minutes=minute, seconds=second)
+
+    # Last-resort parser for values that already contain a date in another
+    # standard representation. Reject pure-time results instead of accepting a
+    # parser-assigned current date.
+    timestamp = pd.to_datetime(text_value, errors="coerce")
+    if pd.isna(timestamp):
+        return pd.NaT
+    timestamp = pd.Timestamp(timestamp)
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.tz_convert("Asia/Tokyo").tz_localize(None)
+    return timestamp
+
+
+
+def parse_service_datetime_series(
+    series: pd.Series,
+    service_dates: pd.Series | None = None,
+) -> pd.Series:
+    if service_dates is None:
+        service_dates = pd.Series(SERVICE_DATE, index=series.index)
+    else:
+        service_dates = service_dates.reindex(series.index).fillna(SERVICE_DATE)
+    values = [
+        parse_service_datetime_value(value, service_dates.loc[index])
+        for index, value in series.items()
+    ]
+    return pd.Series(values, index=series.index, dtype="datetime64[ns]")
+
+
+def parse_datetime_series(series: pd.Series) -> pd.Series:
+    """Backward-compatible alias using the authoritative service date."""
+
+    return parse_service_datetime_series(series)
+
+
+def service_timestamp(clock_text: str) -> pd.Timestamp:
+    return parse_service_datetime_value(clock_text, SERVICE_DATE)
+
+
+def ceil_timestamp(timestamp: pd.Timestamp, interval_min: int) -> pd.Timestamp:
+    if pd.isna(timestamp):
+        return timestamp
+    timestamp = pd.Timestamp(timestamp)
+    midnight = timestamp.normalize()
+    elapsed_seconds = int((timestamp - midnight).total_seconds())
+    interval_seconds = interval_min * 60
+    rounded_seconds = (
+        (elapsed_seconds + interval_seconds - 1) // interval_seconds
+    ) * interval_seconds
+    return midnight + pd.Timedelta(seconds=rounded_seconds)
+
+
+def handling_minutes(node_type: str) -> float:
+    if node_type == "PUDO":
+        return PUDO_HANDLING_MIN
+    if node_type == "HUB":
+        return HUB_HANDLING_MIN
+    return 0.0
+
+
+def stable_hash(*values: Any, length: int = 16) -> str:
+    payload = "||".join(clean_text(value) for value in values)
+    return sha256(payload.encode("utf-8")).hexdigest()[:length]
+
+
+def write_parquet_atomic(table: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.unlink(missing_ok=True)
+    table.to_parquet(temporary, index=False, compression="zstd")
+    temporary.replace(path)
+
+
+def write_csv_atomic(table: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.unlink(missing_ok=True)
+    table.to_csv(temporary, index=False, encoding="utf-8-sig")
+    temporary.replace(path)
+
+
+def write_json_atomic(payload: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.unlink(missing_ok=True)
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2, default=str)
+    temporary.replace(path)
+
+
+def remove_outputs() -> None:
+    """Delete only the active TEST or PRODUCTION run namespace."""
+
+    import shutil
+
+    s3_require(RUN_OUT_DIR.resolve().parent == OUT_ROOT_DIR.resolve() and RUN_OUT_DIR.name == RUN_MODE_LABEL
+               and RUN_MODE_LABEL in {"TEST", "PRODUCTION"}, "Unsafe Step 3 output target")
+    if RUN_OUT_DIR.exists():
+        shutil.rmtree(RUN_OUT_DIR)
+
+    # A production rerun invalidates any older production certificate. A test
+    # rerun must never touch it.
+    if RUN_FULL_PRODUCTION:
+        OUT_FULL_PRODUCTION_CERTIFICATION.unlink(missing_ok=True)
+
+
+
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    if any(pd.isna(x) for x in [lat1, lon1, lat2, lon2]):
+        return float("inf")
+    radius = 6_371_000.0
+    p1 = math.radians(float(lat1))
+    p2 = math.radians(float(lat2))
+    dphi = math.radians(float(lat2) - float(lat1))
+    dlambda = math.radians(float(lon2) - float(lon1))
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(p1) * math.cos(p2) * math.sin(dlambda / 2.0) ** 2
+    )
+    return radius * 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+
+# ============================================================
+# 5. INPUT LOADING AND NORMALIZATION
+# ============================================================
+
+
+# Authoritative CBD handoff; Step 3 prepares candidates/incidence, not allocation.
+STEP3_LOGIC_VERSION = "V8_CBD_POMO256_OPERATING_PERIOD_AND_2M_RESOURCE_HANDOFF"
+STEP2M_MANIFEST_PATH = STEP2M_DIR / "Step2MFinalRouteGeneration.pkl"
+S3_CONTEXT: dict[str, Any] = {"search_counts": defaultdict(int)}
+S3_WARDS = {"千代田区", "港区", "中央区"}
+S3_FEEDS = {"TokyoMetro", "JREast", "ToeiLine", "BusToei"}
+S3_ROAD_RELEASES = {"ROAD_RELEASE_0800": 8, "ROAD_RELEASE_1400": 14}
+
+
+def s3_require(condition, message):
+    if not bool(condition): raise ValueError(message)
+
+
+def s3_json_hash(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+
+
+def s3_file_hash(path):
+    digest = sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""): digest.update(block)
+    return digest.hexdigest()
+
+
+def s3_load_cbd(manifest_path, *, historical=False):
+    import geopandas as gpd
+    import unicodedata
+    require_file(manifest_path, "Verified Step 2M route pool")
+    data = pd.read_pickle(manifest_path)
+    scope = data.get("cbd_study_scope", {})
+    full_expected = historical or RUN_FULL_PRODUCTION
+    if not historical:
+        run_scope = data.get("rl4co_screening_scope", {})
+        s3_require(run_scope.get("mode") == ("FULL" if full_expected else "PILOT")
+                   and run_scope.get("active_od_count") == len(data["od_queries"]), "Step 2M scope does not match the active run")
+        if not full_expected:
+            s3_require(set(data["od_queries"].od_id.astype(str)) == set(run_scope["pilot_od_ids"]),
+                       "Step 2M pilot OD membership changed")
+    s3_require(data.get("step2m_complete") is True and data.get("step2m_structural_certified") is True
+               and data.get("step2m_full_production_complete") is full_expected
+               and data.get("step2m_input_is_batch") is (not full_expected)
+               and data.get("step2m_logic_version") == "V6_CBD_OPERATING_PERIOD_BUFFER_AND_PROXIMITY_FINAL_LIBRARY"
+               and data.get("step2m_cbd_scope_verified") is True
+               and data.get("step2m_road_release_schema") == "ROAD_OD_OPERATING_PERIOD_V1", "Use the structurally complete 2M library for the active scope")
+    s3_require(len(scope.get("wards", [])) == 3 and set(scope["wards"]) == S3_WARDS
+               and set(scope.get("operators", [])) == S3_FEEDS
+               and s3_json_hash(scope) == data.get("cbd_scope_signature") == data.get("step2m_cbd_scope_signature"), "Wrong CBD geographic/operator scope")
+    s3_require(pd.Timestamp(data["service_date"]).date() == pd.Timestamp(SERVICE_DATE).date(), "Configured service date differs from 2M")
+    geography = data["routing_policy"]["geography"]
+    s3_require(geography.get("street_buffer_m") == 1000 and geography.get("metric_crs") == "EPSG:6677"
+               and geography.get("train_ride_geometry_exempt") is True, "CBD road buffer/rail exemption changed")
+    paths = {label: Path(data[key]) for label, key in {
+        "routes": "step2m_final_routes_parquet", "legs": "step2m_final_route_legs_parquet", "pt_segments": "step2m_final_pt_segments_parquet",
+        "zero_connections": "step2m_zero_time_connections_parquet", "road_coverage": "step2m_road_release_coverage_parquet",
+        "pt_coverage": "step2m_pt_window_coverage_parquet", "lineage": "step2m_route_lineage_parquet"}.items()}
+    for label, path in paths.items(): require_file(path, "2M recorded " + label)
+    complete_path = paths["routes"].parent / "Step2MRunManifest.json"
+    complete = json.loads(complete_path.read_text(encoding="utf-8"))
+    s3_require(complete.get("step2m_run_signature") == data["step2m_run_signature"] and complete.get("structural_certified") is True
+               and complete.get("full_production_complete") is full_expected, "2M completion identity mismatch")
+    tables = {name: standardize_columns(pd.read_parquet(path)) for name, path in paths.items()}
+    for name, key in (("routes", "step2m_final_route_count"), ("legs", "step2m_final_route_leg_count"),
+                      ("pt_segments", "step2m_final_pt_segment_count"), ("zero_connections", "step2m_zero_time_connection_count"),
+                      ("lineage", "step2m_lineage_count")):
+        s3_require(len(tables[name]) == int(data[key]), "2M row count changed: " + name)
+    api_path = Path(data["step2da_timed_query_api_path"])
+    require_file(api_path, "2D-A actual-dispatch validator")
+    s3_require(s3_file_hash(api_path) == data["step2da_timed_query_api_sha256"], "Operating-period timed backend changed")
+    contract_api = {"path":str(api_path), "sha256":data["step2da_timed_query_api_sha256"]}
+    routes = tables["routes"]
+    physical_ids = set(data["physical_logistics_nodes"].node_id)
+    s3_require(set(routes.origin_node) | set(routes.destination_node) <= physical_ids, "Unknown final stable physical endpoint")
+    require_columns(routes, {"time_scope", "vehicle_profile", "road_release_id", "road_release_datetime", "road_departure_datetime",
+                              "road_arrival_datetime", "road_departure_validation_scope", "actual_departure_time", "actual_arrival_time",
+                              "boarding_buffer_time_min", "zero_time_connection_count", "path_id", "capacity_resource_fingerprint",
+                              "distance_lower_bound_sanity_pass", "step2m_final_route_flag"}, "Current 2M routes")
+    s3_require(routes.route_candidate_id.is_unique and routes.step2m_run_signature.eq(data["step2m_run_signature"]).all()
+               and routes.step2m_final_route_flag.map(parse_bool).all()
+               and routes.distance_lower_bound_sanity_pass.map(parse_bool).all(), "Invalid or quarantined final-route membership")
+    final_lineage = tables["lineage"].loc[tables["lineage"].step2m_lineage_status.eq("FINAL_STEP2_ROUTE"), "route_candidate_id"]
+    s3_require(set(final_lineage) == set(routes.route_candidate_id), "Final 2M lineage partition mismatch")
+    segments = tables["pt_segments"]
+    require_columns(segments, {"pt_capacity_resource_key", "service_date", "exact_boarded_ride_id", "from_stop_sequence", "to_stop_sequence"}, "2M physical PT resources")
+    s3_require(set(segments.feed_id) <= S3_FEEDS and segments.pt_capacity_resource_key.notna().all(), "Invalid source PT resource keys")
+    boundary = Path(data["routing_network_contract"]["boundary_geojson"])
+    require_file(boundary, "Verified CBD boundary")
+    s3_require(s3_file_hash(boundary) == scope["boundary_sha256"], "CBD boundary changed after routing")
+    wards = gpd.read_file(boundary)
+    name = next((key for key in ("ward_name", "N03_004", "CITY_NAME", "city", "municipality", "ward") if key in wards), None)
+    s3_require(name is not None and wards.crs is not None and not wards.empty and wards.geometry.is_valid.all(), "Invalid CBD polygons")
+    s3_require(set(wards[name].map(lambda value: unicodedata.normalize("NFKC", str(value)))) == S3_WARDS, "Boundary is not the three selected wards")
+    wards = wards.to_crs("EPSG:4326")
+    area = wards.geometry.union_all() if hasattr(wards.geometry, "union_all") else wards.geometry.unary_union
+    for key in ("physical_logistics_nodes", "od_endpoints"):
+        frame = data[key]
+        xy = frame[["longitude", "latitude"]].apply(pd.to_numeric, errors="coerce")
+        points = gpd.points_from_xy(xy.longitude, xy.latitude)
+        s3_require(np.isfinite(xy.to_numpy(dtype=float)).all() and all(area.covers(point) for point in points), "Outside/invalid CBD facilities or demand representatives: " + key)
+    od = data["od_queries"].copy()
+    od["k_id"] = od.od_id.map(clean_text)
+    s3_require(od.k_id.is_unique and od.k_id.ne("").all() and od.origin_cbd_ward.isin(S3_WARDS).all()
+               and od.destination_cbd_ward.isin(S3_WARDS).all(), "Invalid retained CBD OD catalogue")
+    endpoints = set(data["od_endpoints"].endpoint_id)
+    s3_require(set(od.origin_node_id) | set(od.destination_node_id) <= endpoints, "Unknown retained demand endpoint")
+    for item in data["demand_source"]["files"]:
+        path = Path(item["path"]); require_file(path, "Recorded source demand/cluster input")
+        s3_require(s3_file_hash(path) == item["sha256"], "Source demand/cluster centres changed after CBD filtering")
+    for spec in ACTIVE_CARRIERS.values():
+        demand = pd.to_numeric(od[spec["demand_column"]], errors="coerce")
+        s3_require(np.isfinite(demand).all() and demand.ge(0).all(), "Invalid carrier demand")
+    for kind, table, key, expected in ((CONVENTIONAL_ROUTE_TYPE, tables["road_coverage"], "road_release_id", len(OP_ROAD_PERIODS)),
+                                      (MULTIMODAL_ROUTE_TYPE, tables["pt_coverage"], "routing_window_id", 20)):
+        s3_require(len(table) == len(od)*expected and not table.duplicated(["od_id", key]).any()
+                   and set(table.od_id.map(clean_text)) == set(od.k_id), "Incomplete 2M demand/time coverage")
+        counts = routes.loc[routes.route_type.eq(kind)].groupby(["od_id", key]).size()
+        actual = pd.Series([int(counts.get((row.od_id, getattr(row, key)), 0)) for row in table.itertuples(index=False)], index=table.index)
+        s3_require(actual.eq(table.step2m_final_route_count).all() and actual.le(3).all(), "2M shared cap/coverage mismatch")
+    raw_demand = next(Path(item["path"]) for item in data["demand_source"]["files"] if item["role"] == "OD_PARCEL_DEMAND")
+    metadata_path = raw_demand.parent / PUDO_CLUSTERS_FILENAME
+    pudo_metadata = read_csv_flexible(metadata_path) if metadata_path.is_file() else pd.DataFrame()
+    files = {name: {"path": str(path), "sha256": s3_file_hash(path)} for name, path in paths.items()}
+    if metadata_path.is_file(): files["pudo_station_metadata"] = {"path": str(metadata_path), "sha256": s3_file_hash(metadata_path)}
+    contract = {"step2m_run_signature": data["step2m_run_signature"], "cbd_scope_signature": data["cbd_scope_signature"],
+                "manifest_sha256": s3_file_hash(manifest_path), "completion_sha256": s3_file_hash(complete_path),
+                "boundary_sha256": scope["boundary_sha256"], "files": files,
+                "demand_policy": "INHERITED_CBD_OD_VALUES; TWENTY_COMMON_READY_TIME_COHORTS; NO_REDISTRIBUTION"}
+    contract["operating_road_api"] = contract_api
+    S3_CONTEXT.clear(); S3_CONTEXT.update(manifest=data, input_contract=contract, search_counts=defaultdict(int))
+    tables.update(od=od, physical_nodes=data["physical_logistics_nodes"].copy(), endpoint_mapping=data["endpoint_facility_mapping"].copy(),
+                  pt_access_links=data["pt_access_links"].copy(), uniformed_nodes=pd.DataFrame(), pudo_clusters=pudo_metadata, office_clusters=pd.DataFrame())
+    for label, table in tables.items(): print(f"{label:<20}: {len(table):>12,} rows")
+    return tables
+
+
+def s3_nodes(physical, pudo_metadata, routes):
+    require_columns(physical, {"node_id", "node_type", "company", "latitude", "longitude", "cbd_demand_mapping_active"}, "Inherited CBD facilities")
+    s3_require(physical.node_id.is_unique, "Duplicate stable physical facility ID")
+    nodes = physical.copy()
+    nodes["node_type"] = nodes.node_type.map(normalize_node_type)
+    nodes["company"] = nodes.company.map(normalize_company)
+    nodes["legacy_node_id"] = nodes.get("source_id", nodes.node_id).map(clean_text)
+    nodes["legacy_numeric_id"] = pd.to_numeric(nodes.legacy_node_id, errors="coerce")
+    s3_require(nodes.node_type.isin(["HUB", "PUDO"]).all(), "Unsupported physical facility type")
+    station_lookup = {}
+    if len(pudo_metadata):
+        require_columns(pudo_metadata, {"name", "latitude", "longitude", "attribute2"}, "Source PUDO station attributes")
+        for record in pudo_metadata.to_dict("records"):
+            key = (clean_text(record["name"]), round(float(record["latitude"]), 6), round(float(record["longitude"]), 6))
+            flag = clean_text(record["attribute2"]).lower() == "station"
+            s3_require(key not in station_lookup or station_lookup[key] == flag, "Conflicting station classification")
+            station_lookup[key] = flag
+    flags, proofs = [], []
+    for record in nodes.to_dict("records"):
+        if record["node_type"] != "PUDO": flag, proof = False, "NOT_A_PUDO"
+        elif "is_station_pudo" in record and pd.notna(record["is_station_pudo"]): flag, proof = parse_bool(record["is_station_pudo"]), "INHERITED_SOURCE_ATTRIBUTE"
+        else:
+            key = (clean_text(record.get("node_name")), round(float(record["latitude"]), 6), round(float(record["longitude"]), 6))
+            flag, proof = station_lookup.get(key, False), "EXACT_SOURCE_ATTRIBUTE" if key in station_lookup else "STATION_ATTRIBUTE_UNVERIFIED"
+        flags.append(flag); proofs.append(proof)
+    nodes["is_station_pudo"], nodes["station_classification_basis"] = flags, proofs
+    pt = routes.loc[routes.route_type.eq(MULTIMODAL_ROUTE_TYPE)]
+    used = set(pt.origin_node) | set(pt.destination_node)
+    nodes["pt_accessible"] = nodes.get("pt_accessible", pd.Series(False,index=nodes.index)).map(parse_bool) | nodes.node_id.isin(used)
+    nodes["train_accessible"] = pd.to_numeric(nodes.get("train_access_link_count",pd.Series(0,index=nodes.index)),errors="coerce").fillna(0).gt(0) | nodes.is_station_pudo
+    nodes["is_multimodal_nonstation_pudo"] = nodes.node_type.eq("PUDO") & nodes.pt_accessible & ~nodes.is_station_pudo
+    # PUDO capacity has two sizes only: station = 240, non-station = 96 (with or without PT access).
+    nodes["simultaneous_capacity"] = np.select([nodes.node_type.eq("HUB"), nodes.node_type.eq("PUDO") & nodes.is_station_pudo, nodes.node_type.eq("PUDO") & ~nodes.is_station_pudo],
+                                               [HUB_CAPACITY, MULTIMODAL_STATION_PUDO_CAPACITY, MULTIMODAL_NONSTATION_PUDO_CAPACITY], default=np.nan)
+    s3_require(nodes.simultaneous_capacity.notna().all(), "Node without a HUB/PUDO capacity class")
+    nodes["handling_min"] = nodes.node_type.map({"PUDO":PUDO_HANDLING_MIN,"HUB":HUB_HANDLING_MIN})
+    return nodes.reset_index(drop=True)
+
+
+def s3_mapping(mapping, nodes):
+    require_columns(mapping, {"endpoint_id", "endpoint_cluster", "physical_node_id", "mapping_method"}, "Required inherited 2A mapping")
+    s3_require(not mapping.physical_node_id.duplicated().any() and set(mapping.physical_node_id) <= set(nodes.node_id), "Changed or ambiguous facility mapping")
+    active = set(nodes.loc[nodes.cbd_demand_mapping_active.map(parse_bool), "node_id"])
+    s3_require(set(mapping.physical_node_id) == active, "Inactive physical-only facility was remapped, or an active mapping was lost")
+    allowed = set(S3_CONTEXT["manifest"]["od_endpoints"].endpoint_id)
+    s3_require(set(mapping.endpoint_id) <= allowed, "Excluded cluster reintroduced through facility mapping")
+    result = mapping.copy(); result["mapping_source"] = "INHERITED_CBD_STEP2A_MAPPING; NO_RECENTRING_OR_REASSIGNMENT"
+    return result.groupby("endpoint_id", sort=False).physical_node_id.apply(list).to_dict(), result
+
+
+def op_s3_road_api():
+    if "operating_road_api" not in S3_CONTEXT:
+        import importlib.util, sys
+        data = S3_CONTEXT["manifest"]
+        path = Path(data["step2da_timed_query_api_path"])
+        require_file(path, "2D-A timed operating-period validator; rerun revised 2D-A if missing")
+        s3_require(s3_file_hash(path) == data["step2da_timed_query_api_sha256"], "Timed road validator changed after route preparation")
+        name = "step2da_operating_api_" + data["step2da_timed_query_api_sha256"][:16]
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec); sys.modules[name] = module
+        source = path.read_text(encoding="utf-8")
+        cache_line = '    cache = RoadCache(output / "2DA_route_cache")'
+        s3_require(source.count(cache_line) == 1, "Unexpected timed road API cache layout")
+        module._STEP3_ROAD_CACHE = STEP3_TEST_ROOT / "TimedRoadCache" / data["step2da_timed_query_api_sha256"]
+        source = source.replace(cache_line, "    cache = RoadCache(_STEP3_ROAD_CACHE)")
+        exec(compile(source, str(path), "exec"), module.__dict__)
+        module.STEP2DA_PROJECT_ROOT_OVERRIDE = BASE_DIR
+        S3_CONTEXT["operating_road_api"] = module.get_road_route_at_departure
+    return S3_CONTEXT["operating_road_api"]
+
+
+def op_s3_dispatch(movement, earliest_departure):
+    begin, end = op_bounds(SERVICE_DATE, movement["road_release_id"])
+    # Native road searches use whole seconds; never dispatch before parcel readiness.
+    departure = max(op_clock(earliest_departure), begin).ceil("s")
+    if departure >= end: return None
+    naive = departure.tz_localize(None)
+    key = (str(movement["movement_id"]), naive.isoformat())
+    certificates = S3_CONTEXT.setdefault("operating_road_certificates", {})
+    if key not in certificates:
+        if naive == pd.Timestamp(movement["scheduled_departure"]):
+            result = {"r5_reachable": True, "road_evaluation_status": "CERTIFIED_FEASIBLE",
+                "road_departure_datetime": departure.isoformat(),
+                "road_arrival_datetime": op_clock(movement["scheduled_arrival"]).isoformat(),
+                "road_travel_time_min": float(movement["duration_min"]),
+                "road_distance_km": float(movement["distance_m"])/1000,
+                "road_route_cache_key": "", "source_seed_certificate_reused": True,
+                "path_id": movement.get("path_id"), "road_actual_geometry_wkt": None}
+        else:
+            result = op_s3_road_api()(movement["origin_node"], movement["destination_node"],
+                movement["vehicle_profile"], departure.isoformat(), arrival_cutoff=(end-pd.Timedelta(microseconds=1)).isoformat())
+        certificates[key] = result
+        status = str(result.get("road_evaluation_status", "UNRESOLVED"))
+        S3_CONTEXT["search_counts"]["road_operating_period_"+status.lower()] += 1
+        S3_CONTEXT.setdefault("operating_road_query_audit", []).append({
+            "movement_id": movement["movement_id"], "road_release_id": movement["road_release_id"],
+            "vehicle_profile": movement["vehicle_profile"], "departure_time": naive,
+            "period_start": begin.tz_localize(None), "period_end_exclusive": end.tz_localize(None),
+            "evaluation_status": status, "source_seed_certificate_reused": bool(result.get("source_seed_certificate_reused",False)),
+            "road_route_cache_key": result.get("road_route_cache_key", ""),
+            "global_infeasibility_proven": False})
+    result = certificates[key]
+    if result.get("road_evaluation_status") == "UNRESOLVED": return None
+    if not result.get("r5_reachable", False): return None
+    actual = op_clock(result["road_departure_datetime"])
+    arrival = op_clock(result["road_arrival_datetime"])
+    s3_require(actual == departure and begin <= actual <= arrival < end, "Actual road certificate violates its operating period")
+    return naive, arrival.tz_localize(None)
+
+
+def op_s3_emitted_road(movement, departure, arrival):
+    key = (str(movement["movement_id"]), pd.Timestamp(departure).isoformat())
+    result = S3_CONTEXT.get("operating_road_certificates", {}).get(key)
+    s3_require(result is not None and result.get("r5_reachable", False), "Actual road departure has no timed validation certificate")
+    s3_require(op_clock(result["road_arrival_datetime"]).tz_localize(None) == arrival, "Actual road arrival certificate changed")
+    updated = dict(movement)
+    if not result.get("source_seed_certificate_reused",False):
+        updated["path_id"] = "TIMED_"+s3_json_hash([movement["source_route_candidate_id"], str(departure), result["road_route_cache_key"], result.get("road_target_terminal")])[:24]
+    updated.update(distance_m=float(result["road_distance_km"])*1000,
+        duration_min=float(result["road_travel_time_min"]), road_route_cache_key=result.get("road_route_cache_key", ""),
+        road_actual_geometry_wkt=result.get("road_actual_geometry_wkt"),
+        road_actual_departure_certified=True,
+        road_seed_certificate_reused=bool(result.get("source_seed_certificate_reused",False)))
+    return updated
+
+
+def s3_enrich_movements(movements, routes):
+    fields = ["vehicle_profile", "road_release_id", "road_release_datetime", "road_departure_datetime", "road_arrival_datetime",
+              "road_departure_validation_scope", "path_id", "routing_window_id", "boarding_buffer_time_min",
+              "zero_time_connection_count", "capacity_resource_fingerprint"]
+    lookup = routes.set_index("route_candidate_id")
+    for field in fields:
+        movements[field] = movements.source_route_candidate_id.map(lookup[field])
+    # A synthetic connector inherits only support lineage, never its road certificate.
+    synthetic = movements.route_type.eq("SYNTHETIC_PASSENGER_WALK")
+    for field in fields: movements.loc[synthetic, field] = pd.NA
+    movements["nearby_walk_proxy_is_pedestrian_certified"] = False
+    for row in movements.loc[movements.route_type.eq(CONVENTIONAL_ROUTE_TYPE)].itertuples(index=False):
+        expected = service_timestamp(f"{S3_ROAD_RELEASES.get(row.road_release_id, -24):02d}:00:00") if row.road_release_id in S3_ROAD_RELEASES else pd.NaT
+        s3_require(row.fixed_schedule and row.vehicle_type == row.vehicle_profile and row.road_departure_validation_scope == "EXACT_DEPARTURE_ONLY"
+                   and pd.Timestamp(row.scheduled_departure) == parse_service_datetime_value(row.road_departure_datetime) == expected
+                   and pd.Timestamp(row.scheduled_arrival) == parse_service_datetime_value(row.road_arrival_datetime), "Movement changed a road release/profile certificate")
+    road_mask = movements.route_type.eq(CONVENTIONAL_ROUTE_TYPE)
+    for key in ("road_period_start_datetime", "road_period_end_datetime"):
+        movements[key] = pd.Series(pd.NA, index=movements.index, dtype="string")
+    for index, row in movements.loc[road_mask].iterrows():
+        begin, end = op_bounds(SERVICE_DATE, row.road_release_id)
+        s3_require(begin <= op_clock(row.scheduled_departure) <= op_clock(row.scheduled_arrival) < end, "Road seed violates its operating period")
+        movements.loc[index, "road_period_start_datetime"] = begin.isoformat()
+        movements.loc[index, "road_period_end_datetime"] = end.isoformat()
+    return movements
+
+
+def s3_policy_signature(selected_groups):
+    names = ["SERVICE_DATE","RELEASE_START","RELEASE_END_EXCLUSIVE","RELEASE_INTERVAL_MIN","EXPECTED_RELEASE_EPOCHS","TRANSPORT_ARRIVAL_CUTOFF",
+             "EXPRESS_SERVICE_HOURS","PUDO_HANDLING_MIN","HUB_HANDLING_MIN","FINAL_PUDO_COLLECTION_MIN","NEARBY_WALK_MAX_NETWORK_DISTANCE_M",
+             "NEARBY_WALK_MAX_TIME_MIN","PASSENGER_WALK_SPEED_KMH","MIN_NEARBY_WALK_DURATION_MIN","VAN_CAPACITY","TRUCK_CAPACITY",
+             "BUS_SEGMENT_CAPACITY","TRAIN_SEGMENT_CAPACITY","MULTIMODAL_STATION_PUDO_CAPACITY",
+             "MULTIMODAL_NONSTATION_PUDO_CAPACITY","HUB_CAPACITY","FLEET_SIZING_SHARE","FLEET_VAN_SHARE","FLEET_TRUCK_SHARE",
+             "CONVENTIONAL_DISPATCH_INTERVAL_MIN","MAX_MOVEMENTS_PER_JOURNEY","MAX_COMPLETE_JOURNEYS_PER_COHORT","MAX_PARTIAL_JOURNEYS_PER_COHORT",
+             "MAX_NO_DISPATCH_OPTIONS_PER_COHORT","MAX_EARLIEST_FIXED_OPTIONS_PER_DESTINATION","MAX_FLEXIBLE_EXPANSIONS_PER_STATE","BEAM_WIDTH_PER_DEPTH","MAX_PASSENGER_PT_COMPONENTS"]
+    payload = {"logic_version":STEP3_LOGIC_VERSION,"inputs":S3_CONTEXT["input_contract"],"parameters":{name:globals()[name] for name in names},
+               "scenarios":SCENARIOS,"carriers":ACTIVE_CARRIERS,"run_mode":RUN_MODE_LABEL,"selected_groups":sorted(selected_groups),
+               "benchmark_expansion_budget":STEP3_EXPANSION_BUDGET,
+               "road_policy":"OPERATING_PERIODS_WITH_ACTUAL_DISPATCH_REVALIDATION","nearby_walk_policy":"EXPLICIT_SYMMETRIC_ROAD_DISTANCE_PROXY; NO_ZERO_TIME_HUB_RULE"}
+    payload["journey_search_policy"] = S3_CONTEXT["journey_search_policy"]
+    return s3_json_hash(payload), payload
+
+
+# A resumed journey pool must keep the exact policy that produced its saved parts.
+def s3_contract_changes(old, new, prefix=''):
+    if isinstance(old, dict) and isinstance(new, dict):
+        for key in sorted(set(old) | set(new)):
+            path = prefix + ('.' if prefix else '') + str(key)
+            if key not in old:
+                yield path, '<missing>', new[key]
+            elif key not in new:
+                yield path, old[key], '<missing>'
+            else:
+                yield from s3_contract_changes(old[key], new[key], path)
+    elif old != new:
+        yield prefix, old, new
+
+
+def s3_contract_mismatch(old, new, path):
+    normalize = lambda value: json.loads(json.dumps(value, default=str))
+    changes = list(s3_contract_changes(normalize(old), normalize(new)))
+    def brief(value):
+        text = repr(value)
+        return text if len(text) <= 180 else text[:177]+'...'
+    print(f'[STEP 3 RESUME BLOCKED] Existing contract: {path}', flush=True)
+    for field, before, after in changes[:25]:
+        print(f'  {field}', flush=True)
+        print(f'    saved:   {brief(before)}', flush=True)
+        print(f'    current: {brief(after)}', flush=True)
+    return RuntimeError(f'Step 3 resume identity differs in {len(changes)} field(s). '
+        'No saved journey parts or policy were deleted. See the saved/current differences above. '
+        'Keep FORCE_RERUN=False; do not mix journey parts from different inputs or policies.')
+
+
+def s3_saved_contract():
+    path = RUN_OUT_DIR / 'Step3InputContract.json'
+    if FORCE_RERUN or not RUN_OUT_DIR.exists() or not any(RUN_OUT_DIR.iterdir()):
+        return None
+    if not path.is_file():
+        raise RuntimeError(f'Existing Step 3 files have no readable input contract: {path}. '
+                           'They were preserved; no replacement run was started.')
+    saved = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(saved.get('policy'), dict) or s3_json_hash(saved['policy']) != saved.get('run_signature'):
+        raise RuntimeError(f'Saved Step 3 input contract failed its identity check: {path}. Files were preserved.')
+    return saved
+
+
+def s3_archive_known_legacy_run(saved):
+    # Only the obsolete diagonal RL4CO pool described by the V7 -> V8 upgrade
+    # is eligible. Compatible runs and all three other comparison pools stay put.
+    if saved is None or not globals().get('STEP3_ARCHIVE_LEGACY_V7', False):
+        return saved
+    old = saved['policy']
+    qualifies = (not FORCE_RERUN and RUN_MODE_LABEL == 'PRODUCTION'
+        and globals().get('_screening_arm') == 'RL4CO' and globals().get('_journey_arm') == 'RL4CO'
+        and old.get('logic_version') == 'V7_CBD_OPERATING_PERIOD_AND_2M_RESOURCE_HANDOFF'
+        and old.get('benchmark_expansion_budget') == 160
+        and STEP3_LOGIC_VERSION == 'V8_CBD_POMO256_OPERATING_PERIOD_AND_2M_RESOURCE_HANDOFF'
+        and STEP3_EXPANSION_BUDGET == 256)
+    if not qualifies:
+        return saved
+    root = Path(OUT_ROOT_DIR).resolve()
+    source = Path(RUN_OUT_DIR)
+    archive = root/'LegacyRuns'/saved['run_signature']/RUN_MODE_LABEL
+    if (source.is_symlink() or source.resolve() != root/RUN_MODE_LABEL
+            or not source.resolve().is_relative_to(root) or not archive.resolve().is_relative_to(root)):
+        raise RuntimeError('Unexpected Step 3 legacy archive location; no files were moved.')
+    if archive.exists():
+        raise RuntimeError(f'The legacy archive already exists: {archive}. No folder was replaced or deleted.')
+    record = dict(status='ARCHIVING', source_directory=str(source), archive_directory=str(archive),
+        legacy_run_signature=saved['run_signature'], legacy_logic=old['logic_version'], legacy_budget=160,
+        current_logic=STEP3_LOGIC_VERSION, current_budget=256,
+        old_step2m_run_signature=old.get('inputs', {}).get('step2m_run_signature'),
+        current_step2m_run_signature=S3_CONTEXT['input_contract'].get('step2m_run_signature'),
+        archived_files_unchanged=True, original_output_references_are_historical=True)
+    receipt = archive.parent/'Archive.json'
+    def publish(value):
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        pending = receipt.with_suffix('.tmp')
+        try:
+            pending.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+            pending.replace(receipt)
+        finally:
+            pending.unlink(missing_ok=True)
+    publish(record)
+    print('[STEP 3 UPGRADE] Preserve V7/160 separately; construct only RL4CO/RL4CO under V8/256.', flush=True)
+    # Same-filesystem rename preserves the entire old directory. No recursive
+    # delete, file overwrite, or modification of another pool is performed.
+    source.rename(archive)
+    if json.loads((archive/'Step3InputContract.json').read_text(encoding='utf-8')) != saved:
+        raise RuntimeError(f'Archived contract verification failed. Preserved files are in {archive}.')
+    record['status'] = 'ARCHIVED'
+    publish(record)
+    print(f'[ARCHIVED] Legacy fourth pool: {archive}', flush=True)
+    print(f'[NEW POOL] Current fourth pool keeps its original directory: {source}', flush=True)
+    return None
+
+
+def s3_restore_frozen_ranker(saved):
+    if saved is None or not STEP3_USE_RL4CO:
+        return None
+    old = saved['policy']
+    report = old.get('journey_search_policy', {})
+    # Compare all current input/rule settings with the saved policy held fixed.
+    previous = S3_CONTEXT.get('journey_search_policy')
+    try:
+        S3_CONTEXT['journey_search_policy'] = report
+        signature, proposed = s3_policy_signature(old.get('selected_groups', []))
+    finally:
+        if previous is None:
+            S3_CONTEXT.pop('journey_search_policy', None)
+        else:
+            S3_CONTEXT['journey_search_policy'] = previous
+    if signature != saved['run_signature']:
+        raise s3_contract_mismatch(old, proposed, RUN_OUT_DIR/'Step3InputContract.json')
+    method = 'ATTENTION_REINFORCE_POMO_SHARED_STARTS'
+    if report.get('method') != method:
+        raise s3_contract_mismatch({'journey_search_policy':report},
+            {'journey_search_policy':dict(report, method=method)}, RUN_OUT_DIR/'Step3InputContract.json')
+    # Inference resumes from the recorded frozen weights and provenance. It does
+    # not need to reopen/retrain on a historical pool that may since have moved.
+    path = RUN_OUT_DIR/'Step3AttentionPolicy.pt'
+    if not path.is_file():
+        raise RuntimeError(f'This existing learned journey run needs its original frozen policy: {path}. '
+                           'No retraining or journey overwrite was attempted.')
+    checkpoint = torch.load(path, map_location='cpu', weights_only=True)
+    if s3_json_hash(checkpoint.get('training', {})) != s3_json_hash(report):
+        raise RuntimeError(f'Frozen policy metadata differs from its journey input contract: {path}. Files were preserved.')
+    architecture = dict(feature_count=JourneyDecisionEnv.feature_count, embed_dim=MODEL_DIM,
+                        attention_heads=MODEL_HEADS, dropout=MODEL_DROPOUT)
+    recorded_architecture = checkpoint.get('architecture')
+    if recorded_architecture is not None and recorded_architecture != architecture:
+        raise s3_contract_mismatch({'architecture':recorded_architecture}, {'architecture':architecture}, path)
+    if recorded_architecture is None and (MODEL_DIM, MODEL_HEADS, MODEL_DROPOUT) != (256, 8, 0.1):
+        raise RuntimeError('The legacy frozen policy predates architecture metadata. Its known configuration is '
+                           '256 features, 8 attention heads and 0.1 dropout; restore these settings before resuming. Files were preserved.')
+    policy = CandidateAttention(JourneyDecisionEnv.feature_count)
+    try:
+        policy.load_state_dict(checkpoint['policy_state_dict'], strict=True)
+    except (KeyError, RuntimeError) as error:
+        raise RuntimeError(f'Frozen Step 3 policy is incompatible with the current architecture: {path}. '
+                           'No saved files were changed.') from error
+    actual = pilot_policy_digest(policy, 'STEP3_ATTENTION_POMO_V2')
+    if actual != report.get('policy_sha256'):
+        raise RuntimeError(f'Frozen Step 3 policy weights failed the recorded digest check: {path}. Files were preserved.')
+    policy = policy.to(PILOT_DEVICE).eval()
+    policy.validation_return = report.get('validation_return')
+    S3_CONTEXT['frozen_policy_restored'] = True
+    print(f'[RESUME] Exact frozen Step 3 policy restored: {actual[:16]}; no retraining.', flush=True)
+    return dict(report), policy.score_journey_chunks
+
+
+def s3_ranker_for_current_run(active_manifest):
+    saved = s3_saved_contract()
+    saved = s3_archive_known_legacy_run(saved)
+    restored = s3_restore_frozen_ranker(saved)
+    if restored is not None:
+        return restored
+    # Baseline also gets an early contract check before any expensive rebuilding.
+    if saved is not None and not STEP3_USE_RL4CO:
+        S3_CONTEXT['journey_search_policy'] = dict(method='ORIGINAL_ORDER', training_cohorts=0)
+        signature, proposed = s3_policy_signature(saved['policy'].get('selected_groups', []))
+        if signature != saved['run_signature']:
+            raise s3_contract_mismatch(saved['policy'], proposed, RUN_OUT_DIR/'Step3InputContract.json')
+    live_context = dict(S3_CONTEXT)
+    try:
+        return s3_train_from_history(active_manifest)
+    finally:
+        # Historical training is deliberately separate from production. Its loader
+        # clears S3_CONTEXT, so restore the current certified input context afterward.
+        S3_CONTEXT.clear()
+        S3_CONTEXT.update(live_context)
+
+
+def s3_activate_run(selected_groups):
+    signature, payload = s3_policy_signature(selected_groups)
+    path = RUN_OUT_DIR / "Step3InputContract.json"
+    global FORCE_RERUN
+    if not FORCE_RERUN and RUN_OUT_DIR.exists() and any(RUN_OUT_DIR.iterdir()):
+        old = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if old.get("run_signature") != signature:
+            raise s3_contract_mismatch(old.get('policy', {}), payload, path)
+    S3_CONTEXT.update(run_signature=signature, policy=payload, selected_groups=set(selected_groups))
+    if FORCE_RERUN:
+        arm_dir = (Path(STEP2_TEST_PROJECT_ROOT) / STEP2_TEST_FOLDER).resolve()
+        s3_require(RUN_OUT_DIR.resolve().is_relative_to(arm_dir) and not RUN_OUT_DIR.is_symlink(),
+                   "Cannot replace a Step 3 directory outside the selected screening arm.")
+        remove_outputs()
+    for directory in (JOURNEY_PARTS_DIR,MOVEMENT_USE_PARTS_DIR,NODE_OCCUPANCY_PARTS_DIR,PT_USE_PARTS_DIR,VEHICLE_USE_PARTS_DIR,GROUP_MARKERS_DIR): directory.mkdir(parents=True,exist_ok=True)
+    if not FORCE_RERUN: s3_committed_batches()
+    write_json_atomic({"run_signature":signature,"policy":payload},path)
+
+
+def s3_committed_batches():
+    if "commits" in S3_CONTEXT: return S3_CONTEXT["commits"]
+    markers = {}
+    for path in GROUP_MARKERS_DIR.glob("*.json"):
+        item = json.loads(path.read_text(encoding="utf-8"))
+        s3_require(item.get("run_signature") == S3_CONTEXT["run_signature"], "Stale group marker identity")
+        markers[item["od_company_group_id"]] = item
+    done, parts = set(), set()
+    for item in markers.values():
+        group_ids, number = item.get("batch_group_ids",[]), item.get("part_number")
+        if number in parts: continue
+        if not group_ids or not all(key in markers and markers[key].get("part_number") == number
+                                   and markers[key].get("status") == "COMPLETE" and markers[key].get("batch_group_ids") == group_ids
+                                   and markers[key].get("part_hashes") == item.get("part_hashes") for key in group_ids): continue
+        s3_require(set(group_ids) <= S3_CONTEXT["selected_groups"], "Checkpoint has unrelated demand groups")
+        for label, spec in item["part_hashes"].items():
+            s3_require(label in {"journeys","journey_movements","node_occupancy","pt_segment_use","vehicle_use"}
+                       and spec["filename"] == f"part_{number:06d}.parquet", "Invalid checkpoint part reference")
+            path = PARTS_DIR / label / spec["filename"]
+            s3_require(path.is_file() and s3_file_hash(path) == spec["sha256"], "Checkpoint part content changed")
+        done.update(group_ids); parts.add(number)
+    S3_CONTEXT["commits"] = (done,parts)
+    return done,parts
+
+
+def s3_marker_parts(number):
+    result = {}
+    for directory in (JOURNEY_PARTS_DIR,MOVEMENT_USE_PARTS_DIR,NODE_OCCUPANCY_PARTS_DIR,PT_USE_PARTS_DIR,VEHICLE_USE_PARTS_DIR):
+        path = directory / f"part_{number:06d}.parquet"
+        if path.is_file(): result[directory.name] = {"filename":path.name,"sha256":s3_file_hash(path)}
+    return result
+
+
+def s3_search_summary():
+    counts = defaultdict(int)
+    done,_ = s3_committed_batches()
+    for group in done:
+        item = json.loads(group_marker_path(group).read_text(encoding="utf-8"))
+        for key,value in item.get("search_counts",{}).items(): counts[key] += value
+    return dict(counts)
+
+
+def s3_extra_audit(nodes, movements, run_cohorts):
+    rows = []
+    def add(metric,value,status="PASS",detail=""):
+        rows.append({"section":"CBD_CONTRACT","metric":metric,"value":value,"status":status,"expected":"","detail":detail})
+    add("step2m_run_signature",S3_CONTEXT["manifest"]["step2m_run_signature"])
+    add("retained_cbd_od_count",len(S3_CONTEXT["manifest"]["od_queries"]))
+    add("retained_physical_only_unmapped_facilities",int((~nodes.cbd_demand_mapping_active.map(parse_bool)).sum()))
+    add("station_attribute_unverified",int(nodes.station_classification_basis.eq("STATION_ATTRIBUTE_UNVERIFIED").sum()),"WARN" if nodes.station_classification_basis.eq("STATION_ATTRIBUTE_UNVERIFIED").any() else "PASS")
+    add("aggregate_capacity_feasibility_certified",False,detail="Shared competition is enforced by Step 4")
+    add("global_transport_infeasibility_proven",False,detail="Bounded candidate search; no-dispatch remains available")
+    for key,value in s3_search_summary().items(): add("search_"+key,value,"INFO")
+    if OUT_JOURNEY_MOVEMENTS.is_file():
+        emitted_path = str(OUT_JOURNEY_MOVEMENTS).replace("'", "''")
+        library_path = str(OUT_MOVEMENT_LIBRARY).replace("'", "''")
+        connection = duckdb.connect(database=":memory:")
+        bad = connection.execute(f"SELECT COUNT(*) FROM read_parquet('{emitted_path}') e LEFT JOIN read_parquet('{library_path}') m USING (movement_id) WHERE e.route_type='CONVENTIONAL_ROAD' AND (m.movement_id IS NULL OR e.road_actual_departure_certified IS NOT TRUE OR e.departure_time < CAST(e.road_period_start_datetime AS TIMESTAMPTZ) AT TIME ZONE 'Asia/Tokyo' OR e.arrival_time >= CAST(e.road_period_end_datetime AS TIMESTAMPTZ) AT TIME ZONE 'Asia/Tokyo' OR e.arrival_time < e.departure_time OR e.vehicle_type IS DISTINCT FROM m.vehicle_profile OR (e.road_seed_certificate_reused IS NOT TRUE AND length(coalesce(e.road_route_cache_key,''))=0))").fetchone()[0]
+        connection.close()
+        add("shifted_or_reclassified_road_movements",bad,"FAIL" if bad else "PASS")
+    return pd.DataFrame(rows)
+
+
+def load_inputs() -> dict[str, pd.DataFrame]:
+    banner("LOAD VERIFIED CBD STEP 2M INPUTS AND INHERITED DEMAND")
+    return s3_load_cbd(STEP2M_MANIFEST_PATH)
+
+
+
+def build_node_table(uniformed_nodes, pudo_clusters, routes, physical_nodes, pt_access_links):
+    banner("BUILD NODES FROM THE INHERITED CBD PHYSICAL FACILITIES")
+    return s3_nodes(physical_nodes, pudo_clusters, routes)
+
+
+
+def build_endpoint_mapping(mapping, nodes, office_clusters):
+    banner("PRESERVE THE CBD STEP 2A CLUSTER/FACILITY MAPPING")
+    return s3_mapping(mapping, nodes)
+
+
+# ============================================================
+# 6. PARCEL COHORTS AND FLEET
+# ============================================================
+
+
+def build_release_epochs() -> list[pd.Timestamp]:
+    start = service_timestamp(RELEASE_START)
+    end = service_timestamp(RELEASE_END_EXCLUSIVE)
+    epochs: list[pd.Timestamp] = []
+    cursor = start
+    while cursor < end:
+        epochs.append(cursor)
+        cursor += pd.Timedelta(minutes=RELEASE_INTERVAL_MIN)
+
+    if len(epochs) != EXPECTED_RELEASE_EPOCHS:
+        raise ValueError(
+            f"Expected {EXPECTED_RELEASE_EPOCHS} release epochs, got {len(epochs)}."
+        )
+    return epochs
+
+
+def build_parcel_cohorts(od: pd.DataFrame) -> pd.DataFrame:
+    banner("STEP 3A — BUILD AGGREGATE PARCEL COHORTS")
+
+    epochs = build_release_epochs()
+    rows: list[dict[str, Any]] = []
+
+    od_work = od.copy()
+    od_work["od_id"] = od_work["k_id"].map(clean_text)
+    od_work["origin_cluster_id"] = [
+        normalize_demand_cluster(cluster, endpoint_type)
+        for cluster, endpoint_type in zip(
+            od_work["origin_cluster"],
+            od_work["origin_type"],
+        )
+    ]
+    od_work["destination_cluster_id"] = [
+        normalize_demand_cluster(cluster, endpoint_type)
+        for cluster, endpoint_type in zip(
+            od_work["destination_cluster"],
+            od_work["destination_type"],
+        )
+    ]
+    od_work["origin_endpoint_type"] = (
+        od_work["origin_type"].map(clean_text).str.lower()
+    )
+    od_work["destination_endpoint_type"] = (
+        od_work["destination_type"].map(clean_text).str.lower()
+    )
+
+    if od_work["od_id"].eq("").any():
+        raise ValueError("OD demand contains blank k_id values.")
+    if od_work["od_id"].duplicated().any():
+        raise ValueError("OD demand contains duplicate k_id values.")
+    if (
+        od_work["origin_cluster_id"].eq("")
+        | od_work["destination_cluster_id"].eq("")
+    ).any():
+        raise ValueError("At least one OD row has an invalid demand-cluster ID.")
+
+    for carrier_code, metadata in ACTIVE_CARRIERS.items():
+        demand_col = metadata["demand_column"]
+        demand = safe_numeric(od_work[demand_col], default=0.0)
+
+        positive_indices = demand.gt(0)
+        carrier_od = od_work.loc[positive_indices].copy()
+        carrier_demand = demand.loc[positive_indices]
+
+        for source_index, source_row in carrier_od.iterrows():
+            daily_demand = float(carrier_demand.loc[source_index])
+            quantity_per_epoch = daily_demand / len(epochs)
+            group_id = (
+                f"S3G::{clean_text(source_row['od_id'])}::{carrier_code}"
+            )
+
+            for release_index, release_time in enumerate(epochs, start=1):
+                cohort_id = f"{group_id}::{release_time.strftime('%H%M')}"
+                rows.append(
+                    {
+                        "cohort_id": cohort_id,
+                        "od_company_group_id": group_id,
+                        "od_id": clean_text(source_row["od_id"]),
+                        "parcel_carrier_code": carrier_code,
+                        "parcel_company": metadata["company"],
+                        "origin_endpoint_id": source_row["origin_cluster_id"],
+                        "destination_endpoint_id": source_row["destination_cluster_id"],
+                        "origin_cluster_id": source_row["origin_cluster_id"],
+                        "destination_cluster_id": source_row["destination_cluster_id"],
+                        "origin_endpoint_type": source_row["origin_endpoint_type"],
+                        "destination_endpoint_type": source_row["destination_endpoint_type"],
+                        "release_epoch_index": release_index,
+                        "release_time": release_time,
+                        "daily_parcel_demand": daily_demand,
+                        "cohort_quantity": quantity_per_epoch,
+                        "express_deadline": release_time
+                        + pd.Timedelta(hours=EXPRESS_SERVICE_HOURS),
+                        "transport_arrival_cutoff": service_timestamp(
+                            TRANSPORT_ARRIVAL_CUTOFF
+                        ),
+                        "parcel_size_class": "SIZE_60",
+                        "parcel_capacity_units": 1.0,
+                    }
+                )
+
+    cohorts = pd.DataFrame(rows)
+    if cohorts.empty:
+        raise RuntimeError("No positive parcel-demand cohorts were generated.")
+
+    cohorts = cohorts.sort_values(
+        ["od_id", "parcel_carrier_code", "release_time"]
+    ).reset_index(drop=True)
+
+    check = (
+        cohorts.groupby(["od_id", "parcel_carrier_code"], as_index=False)
+        .agg(
+            summed_cohort_quantity=("cohort_quantity", "sum"),
+            daily_parcel_demand=("daily_parcel_demand", "first"),
+            release_count=("release_time", "count"),
+        )
+    )
+    if not np.allclose(
+        check["summed_cohort_quantity"],
+        check["daily_parcel_demand"],
+        rtol=1e-9,
+        atol=1e-6,
+    ):
+        raise ValueError("Cohort quantities do not reconstruct daily demand.")
+    if not check["release_count"].eq(EXPECTED_RELEASE_EPOCHS).all():
+        raise ValueError("At least one OD-company group does not have 20 releases.")
+
+    print(f"OD rows:                    {od_work['od_id'].nunique():,}")
+    print(f"Demand clusters:            {pd.concat([od_work['origin_cluster_id'], od_work['destination_cluster_id']]).nunique():,}")
+    print(f"Positive OD-company groups: {cohorts['od_company_group_id'].nunique():,}")
+    print(f"Parcel cohorts:             {len(cohorts):,}")
+    print(f"Release epochs:             {cohorts['release_time'].nunique():,}")
+    print(f"Total expected demand:      {cohorts['cohort_quantity'].sum():,.3f}")
+
+    return cohorts
+
+
+def build_fleet_table(od: pd.DataFrame) -> pd.DataFrame:
+    rows: list[dict[str, Any]] = []
+
+    for carrier_code, metadata in ACTIVE_CARRIERS.items():
+        daily_demand = float(
+            safe_numeric(od[metadata["demand_column"]], default=0.0).sum()
+        )
+        fleet_basis = daily_demand * FLEET_SIZING_SHARE
+        van_basis = fleet_basis * FLEET_VAN_SHARE
+        truck_basis = fleet_basis * FLEET_TRUCK_SHARE
+        vans = int(math.ceil(van_basis / VAN_CAPACITY)) if van_basis > 0 else 0
+        trucks = int(math.ceil(truck_basis / TRUCK_CAPACITY)) if truck_basis > 0 else 0
+
+        rows.append(
+            {
+                "carrier_code": carrier_code,
+                "company": metadata["company"],
+                "daily_parcel_demand": daily_demand,
+                "fleet_sizing_share": FLEET_SIZING_SHARE,
+                "fleet_sizing_demand_basis": fleet_basis,
+                "van_share_of_fleet_basis": FLEET_VAN_SHARE,
+                "truck_share_of_fleet_basis": FLEET_TRUCK_SHARE,
+                "van_capacity": VAN_CAPACITY,
+                "truck_capacity": TRUCK_CAPACITY,
+                "van_count": vans,
+                "truck_count": trucks,
+                "daily_throughput_cap_applied": False,
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+# ============================================================
+# 7. STEP 2 ROUTES -> ELEMENTARY MOVEMENT LIBRARY
+# ============================================================
+
+
+def build_movement_library(
+    routes: pd.DataFrame,
+    legs: pd.DataFrame,
+    nodes: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    banner("STEP 3C — BUILD ELEMENTARY MOVEMENT LIBRARY")
+
+    node_lookup = nodes.set_index("node_id").to_dict("index")
+    valid_nodes = set(node_lookup)
+
+    def alias_key(value: Any) -> str:
+        return re.sub(r"\\s+", "", clean_text(value)).upper()
+
+    alias_to_nodes: dict[str, set[str]] = defaultdict(set)
+
+    def add_alias(alias: Any, canonical: str) -> None:
+        key = alias_key(alias)
+        if key:
+            alias_to_nodes[key].add(canonical)
+
+    for record in nodes.to_dict("records"):
+        canonical = clean_text(record["node_id"])
+        node_type = clean_text(record["node_type"]).upper()
+        legacy = clean_text(record.get("legacy_node_id"))
+        add_alias(canonical, canonical)
+        add_alias(legacy, canonical)
+
+        numeric_value = pd.to_numeric(
+            pd.Series([record.get("legacy_numeric_id")]), errors="coerce"
+        ).iloc[0]
+        if pd.isna(numeric_value):
+            match = re.search(r"(\\d+)$", canonical)
+            numeric_value = int(match.group(1)) if match else np.nan
+
+        if pd.notna(numeric_value):
+            number = int(numeric_value)
+            if node_type == "PUDO":
+                aliases = {
+                    f"PUDO_{number}",
+                    f"PUDO_{number:06d}",
+                    f"PUDO::PUDO_{number}",
+                    f"PUDO::PUDO_{number:06d}",
+                }
+            else:
+                aliases = {
+                    f"HUB_{number}",
+                    f"LSP_{number}",
+                    f"LSP_{number:06d}",
+                    f"LSP_HUB::HUB_{number}",
+                    f"LSP_HUB::LSP_{number}",
+                    f"LSP_HUB::LSP_{number:06d}",
+                    f"HUB::HUB_{number}",
+                }
+            for alias in aliases:
+                add_alias(alias, canonical)
+
+        if node_type == "PUDO":
+            add_alias(f"PUDO::{canonical}", canonical)
+        else:
+            add_alias(f"LSP_HUB::{canonical}", canonical)
+            if legacy:
+                add_alias(f"LSP_HUB::{legacy}", canonical)
+
+    def endpoint_alias_variants(raw_value: Any) -> list[str]:
+        raw = clean_text(raw_value)
+        if not raw:
+            return []
+        variants: list[str] = [raw]
+        if "::" in raw:
+            parts = [part for part in raw.split("::") if clean_text(part)]
+            variants.extend(parts)
+            if parts:
+                variants.append(parts[-1])
+
+        upper = raw.upper()
+        pudo_match = re.search(r"PUDO[^0-9]*(\\d+)", upper)
+        if pudo_match:
+            number = int(pudo_match.group(1))
+            variants.extend([f"PUDO_{number}", f"PUDO_{number:06d}"])
+
+        hub_match = re.search(r"(?:HUB|LSP)[^0-9]*(\\d+)", upper)
+        if hub_match:
+            number = int(hub_match.group(1))
+            variants.extend([f"HUB_{number}", f"LSP_{number}", f"LSP_{number:06d}"])
+        return list(dict.fromkeys(variants))
+
+    def resolve_route_endpoint(raw_value: Any) -> str:
+        candidates: set[str] = set()
+        for variant in endpoint_alias_variants(raw_value):
+            candidates.update(alias_to_nodes.get(alias_key(variant), set()))
+        if len(candidates) == 1:
+            return next(iter(candidates))
+        if not candidates:
+            return ""
+
+        token = alias_key(raw_value)
+        if "PUDO" in token:
+            typed = {
+                node_id for node_id in candidates
+                if node_lookup[node_id]["node_type"] == "PUDO"
+            }
+            if len(typed) == 1:
+                return next(iter(typed))
+        if "HUB" in token or "LSP" in token:
+            typed = {
+                node_id for node_id in candidates
+                if node_lookup[node_id]["node_type"] == "HUB"
+            }
+            if len(typed) == 1:
+                return next(iter(typed))
+        return ""
+
+    leg_work = legs.copy()
+    leg_work["route_candidate_id"] = leg_work["route_candidate_id"].map(clean_text)
+    leg_work["distance_m"] = safe_numeric(leg_work["distance_m"])
+    leg_work = leg_work.loc[
+        leg_work["route_candidate_id"].ne("")
+        & leg_work["distance_m"].notna()
+        & leg_work["distance_m"].ge(0)
+    ].copy()
+    route_leg_distance = (
+        leg_work.groupby("route_candidate_id", sort=False)["distance_m"]
+        .sum()
+        .to_dict()
+    )
+    leg_work["normalized_mode"] = leg_work["mode"].map(normalize_mode)
+    route_mode_distance = (
+        leg_work.groupby(["route_candidate_id", "normalized_mode"], sort=False)["distance_m"]
+        .sum()
+        .to_dict()
+    )
+
+    work = routes.copy()
+    work["route_candidate_id"] = work["route_candidate_id"].map(clean_text)
+    work["route_type"] = work["route_type"].map(clean_text).str.upper()
+    work["origin_node_raw"] = work["origin_node"].map(clean_text)
+    work["destination_node_raw"] = work["destination_node"].map(clean_text)
+    work["origin_node"] = work["origin_node_raw"].map(lambda value: value if value in valid_nodes else "")
+    work["destination_node"] = work["destination_node_raw"].map(lambda value: value if value in valid_nodes else "")
+    work["total_travel_time_min"] = safe_numeric(work["total_travel_time_min"])
+    work["road_distance_m"] = safe_numeric(work["road_distance_m"])
+    work["route_start_time"] = parse_service_datetime_series(work["route_start_time"])
+    work["route_completion_time"] = parse_service_datetime_series(
+        work["route_completion_time"]
+    )
+
+    print(f"Step 2M route rows received:         {len(work):,}")
+    print(
+        "Resolved physical origin endpoints: "
+        f"{int(work['origin_node'].isin(valid_nodes).sum()):,}"
+    )
+    print(
+        "Resolved physical destination endpoints: "
+        f"{int(work['destination_node'].isin(valid_nodes).sum()):,}"
+    )
+
+    base_rows: list[dict[str, Any]] = []
+    route_audit_rows: list[dict[str, Any]] = []
+    walk_pair_support: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def audit_row(row: pd.Series, status: str, reason: str, movement_id: str = "") -> dict[str, Any]:
+        origin = clean_text(row.get("origin_node"))
+        destination = clean_text(row.get("destination_node"))
+        return {
+            "route_candidate_id": clean_text(row.get("route_candidate_id")),
+            "route_type": clean_text(row.get("route_type")),
+            "origin_node_raw": clean_text(row.get("origin_node_raw")),
+            "destination_node_raw": clean_text(row.get("destination_node_raw")),
+            "origin_node_canonical": origin,
+            "destination_node_canonical": destination,
+            "origin_node_type": node_lookup.get(origin, {}).get("node_type", ""),
+            "destination_node_type": node_lookup.get(destination, {}).get("node_type", ""),
+            "movement_status": status,
+            "movement_reason": reason,
+            "accepted_movement_id": movement_id,
+        }
+
+    for _, row in work.iterrows():
+        route_id = clean_text(row["route_candidate_id"])
+        origin = clean_text(row["origin_node"])
+        destination = clean_text(row["destination_node"])
+        route_type = clean_text(row["route_type"]).upper()
+
+        if not route_id:
+            route_audit_rows.append(audit_row(row, "EXCLUDED", "MISSING_ROUTE_ID"))
+            continue
+        if origin not in valid_nodes or destination not in valid_nodes:
+            route_audit_rows.append(
+                audit_row(row, "EXCLUDED", "UNRESOLVED_PHYSICAL_ENDPOINT")
+            )
+            continue
+
+        origin_type = node_lookup[origin]["node_type"]
+        destination_type = node_lookup[destination]["node_type"]
+        duration_min = float(row["total_travel_time_min"]) if pd.notna(row["total_travel_time_min"]) else np.nan
+        if not math.isfinite(duration_min) or duration_min < 0:
+            route_audit_rows.append(audit_row(row, "EXCLUDED", "INVALID_DURATION"))
+            continue
+
+        leg_distance = route_leg_distance.get(route_id, np.nan)
+        road_distance = float(row["road_distance_m"]) if pd.notna(row["road_distance_m"]) else np.nan
+
+        movement_class = ""
+        movement_mode = ""
+        vehicle_type = ""
+        passenger_component = False
+        passenger_pt_component = False
+        fixed_schedule = False
+        capacity = np.nan
+        distance_m = np.nan
+        distance_source = ""
+        pt_walk_distance_m = 0.0
+        pt_bus_distance_m = 0.0
+        pt_train_distance_m = 0.0
+
+        if route_type == CONVENTIONAL_ROUTE_TYPE:
+            fixed_schedule = True
+            if origin_type == "HUB" and destination_type == "HUB":
+                movement_class = "CONVENTIONAL_HUB_HUB"
+                movement_mode = "TRUCK"
+                vehicle_type = "TRUCK"
+                capacity = TRUCK_CAPACITY
+            elif {origin_type, destination_type} == {"HUB", "PUDO"}:
+                movement_class = "CONVENTIONAL_HUB_PUDO"
+                movement_mode = "VAN"
+                vehicle_type = "VAN"
+                capacity = VAN_CAPACITY
+            elif origin_type == "PUDO" and destination_type == "PUDO":
+                route_audit_rows.append(
+                    audit_row(row, "EXCLUDED", "DIRECT_CONVENTIONAL_PUDO_PUDO_FORBIDDEN")
+                )
+                continue
+            else:
+                route_audit_rows.append(
+                    audit_row(row, "EXCLUDED", "UNSUPPORTED_CONVENTIONAL_ENDPOINT_ROLE")
+                )
+                continue
+
+            if clean_text(row.get("vehicle_profile")) != vehicle_type:
+                route_audit_rows.append(audit_row(row, "EXCLUDED", "CERTIFIED_VEHICLE_PROFILE_INCOMPATIBLE_WITH_MOVEMENT_ROLE"))
+                continue
+            if math.isfinite(road_distance) and road_distance >= 0:
+                distance_m = road_distance
+                distance_source = "STEP2_EXACT_ROAD_DISTANCE"
+            elif math.isfinite(float(leg_distance)) and float(leg_distance) >= 0:
+                distance_m = float(leg_distance)
+                distance_source = "STEP2_LEG_DISTANCE_SUM_FALLBACK"
+            else:
+                route_audit_rows.append(
+                    audit_row(row, "EXCLUDED", "MISSING_CONVENTIONAL_DISTANCE")
+                )
+                continue
+
+        elif route_type == MULTIMODAL_ROUTE_TYPE:
+            if origin_type == "PUDO" and destination_type == "PUDO":
+                movement_class = "PASSENGER_PT_PUDO_PUDO"
+                movement_mode = "PASSENGER_PT"
+                passenger_component = True
+                passenger_pt_component = True
+                fixed_schedule = True
+                if not math.isfinite(float(leg_distance)) or float(leg_distance) <= 0:
+                    route_audit_rows.append(
+                        audit_row(row, "EXCLUDED", "MISSING_OR_NONPOSITIVE_PT_LEG_DISTANCE")
+                    )
+                    continue
+                distance_m = float(leg_distance)
+                distance_source = "STEP2_ROUTE_LEG_DISTANCE_SUM"
+                pt_walk_distance_m = float(route_mode_distance.get((route_id, "WALK"), 0.0))
+                pt_bus_distance_m = float(route_mode_distance.get((route_id, "BUS"), 0.0))
+                pt_train_distance_m = float(route_mode_distance.get((route_id, "TRAIN"), 0.0))
+            elif {origin_type, destination_type} == {"HUB", "PUDO"}:
+                route_audit_rows.append(
+                    audit_row(
+                        row,
+                        "EXCLUDED",
+                        "MULTIMODAL_HUB_PUDO_REPLACED_BY_SEPARATE_NEARBY_WALK_RULE",
+                    )
+                )
+                continue
+            else:
+                route_audit_rows.append(
+                    audit_row(row, "EXCLUDED", "UNSUPPORTED_MULTIMODAL_ENDPOINT_ROLE")
+                )
+                continue
+        else:
+            route_audit_rows.append(audit_row(row, "EXCLUDED", "UNSUPPORTED_ROUTE_TYPE"))
+            continue
+
+        scheduled_departure = row["route_start_time"]
+        scheduled_arrival = row["route_completion_time"]
+        if fixed_schedule and (
+            pd.isna(scheduled_departure)
+            or pd.isna(scheduled_arrival)
+            or scheduled_arrival < scheduled_departure
+        ):
+            route_audit_rows.append(audit_row(row, "EXCLUDED", "INVALID_FIXED_SCHEDULE"))
+            continue
+
+        base_rows.append(
+            {
+                "movement_id": route_id,
+                "source_route_candidate_id": route_id,
+                "route_type": route_type,
+                "movement_class": movement_class,
+                "movement_mode": movement_mode,
+                "vehicle_type": vehicle_type,
+                "origin_node": origin,
+                "destination_node": destination,
+                "origin_node_type": origin_type,
+                "destination_node_type": destination_type,
+                "fixed_schedule": fixed_schedule,
+                "scheduled_departure": scheduled_departure,
+                "scheduled_arrival": scheduled_arrival,
+                "duration_min": duration_min,
+                "distance_m": distance_m,
+                "distance_source": distance_source,
+                "pt_walk_distance_m": pt_walk_distance_m,
+                "pt_bus_distance_m": pt_bus_distance_m,
+                "pt_train_distance_m": pt_train_distance_m,
+                "passenger_component": passenger_component,
+                "passenger_pt_component": passenger_pt_component,
+                "movement_capacity": capacity,
+                "network_distance_proxy_used": False,
+                "walk_pair_id": "",
+                "synthetic_reverse_direction": False,
+                "minimum_walk_duration_applied": False,
+                "source_step": "STEP2M",
+            }
+        )
+        route_audit_rows.append(audit_row(row, "ACCEPTED", movement_class, route_id))
+
+        if (
+            route_type == CONVENTIONAL_ROUTE_TYPE
+            and {origin_type, destination_type} == {"HUB", "PUDO"}
+            and math.isfinite(distance_m)
+            and 0 <= distance_m <= NEARBY_WALK_MAX_NETWORK_DISTANCE_M
+        ):
+            pair = tuple(sorted((origin, destination)))
+            current = walk_pair_support.get(pair)
+            candidate_support = {
+                "node_a": pair[0],
+                "node_b": pair[1],
+                "distance_m": float(distance_m),
+                "support_route_id": route_id,
+                "observed_directions": {(origin, destination)},
+            }
+            if current is None:
+                walk_pair_support[pair] = candidate_support
+            else:
+                current["observed_directions"].add((origin, destination))
+                if float(distance_m) < float(current["distance_m"]):
+                    current["distance_m"] = float(distance_m)
+                    current["support_route_id"] = route_id
+
+    synthetic_walk_rows: list[dict[str, Any]] = []
+    for pair, support in sorted(walk_pair_support.items()):
+        node_a, node_b = pair
+        if node_lookup[node_a]["node_type"] == "HUB":
+            hub, pudo = node_a, node_b
+        else:
+            hub, pudo = node_b, node_a
+        distance_m = float(support["distance_m"])
+        raw_walking_time = distance_m / 1_000.0 / PASSENGER_WALK_SPEED_KMH * 60.0
+        walking_time_min = max(MIN_NEARBY_WALK_DURATION_MIN, raw_walking_time)
+        if walking_time_min > NEARBY_WALK_MAX_TIME_MIN + 1e-9:
+            continue
+
+        walk_pair_id = "S3WALKPAIR::" + stable_hash(hub, pudo, length=20)
+        for origin, destination, direction_label in [
+            (hub, pudo, "HUB_TO_PUDO"),
+            (pudo, hub, "PUDO_TO_HUB"),
+        ]:
+            synthetic_walk_rows.append(
+                {
+                    "movement_id": f"{walk_pair_id}::{direction_label}",
+                    "source_route_candidate_id": support["support_route_id"],
+                    "route_type": "SYNTHETIC_PASSENGER_WALK",
+                    "movement_class": "PASSENGER_WALK_HUB_PUDO",
+                    "movement_mode": "PASSENGER_WALK",
+                    "vehicle_type": "",
+                    "origin_node": origin,
+                    "destination_node": destination,
+                    "origin_node_type": node_lookup[origin]["node_type"],
+                    "destination_node_type": node_lookup[destination]["node_type"],
+                    "fixed_schedule": False,
+                    "scheduled_departure": pd.NaT,
+                    "scheduled_arrival": pd.NaT,
+                    "duration_min": walking_time_min,
+                    "distance_m": distance_m,
+                    "distance_source": "STEP2_CONVENTIONAL_ROAD_NETWORK_PROXY",
+                    "pt_walk_distance_m": distance_m,
+                    "pt_bus_distance_m": 0.0,
+                    "pt_train_distance_m": 0.0,
+                    "passenger_component": True,
+                    "passenger_pt_component": False,
+                    "movement_capacity": np.nan,
+                    "network_distance_proxy_used": True,
+                    "walk_pair_id": walk_pair_id,
+                    "synthetic_reverse_direction": (
+                        (origin, destination) not in support["observed_directions"]
+                    ),
+                    "minimum_walk_duration_applied": raw_walking_time < MIN_NEARBY_WALK_DURATION_MIN,
+                    "source_step": "STEP3_SYMMETRIC_WALK_FROM_STEP2_ROAD_DISTANCE",
+                }
+            )
+
+    movements = pd.DataFrame(base_rows + synthetic_walk_rows)
+    route_audit = pd.DataFrame(route_audit_rows)
+    if movements.empty:
+        reason_counts = route_audit["movement_reason"].value_counts(dropna=False)
+        raise RuntimeError(
+            "Movement library is empty after approved role filtering. Exclusion reasons:\\n"
+            + reason_counts.to_string()
+        )
+
+    movements = movements.drop_duplicates("movement_id", keep="first")
+    movements = movements.sort_values(
+        ["origin_node", "fixed_schedule", "scheduled_departure", "duration_min", "movement_id"]
+    ).reset_index(drop=True)
+
+    fixed_invalid = movements["fixed_schedule"] & (
+        movements["scheduled_departure"].isna()
+        | movements["scheduled_arrival"].isna()
+        | movements["scheduled_arrival"].lt(movements["scheduled_departure"])
+    )
+    if fixed_invalid.any():
+        raise ValueError(
+            f"{int(fixed_invalid.sum()):,} fixed passenger movements have invalid times."
+        )
+
+    print(f"Elementary movements:              {len(movements):,}")
+    print(f"Conventional truck movements:      {(movements['movement_mode'] == 'TRUCK').sum():,}")
+    print(f"Conventional van movements:        {(movements['movement_mode'] == 'VAN').sum():,}")
+    print(f"Passenger PT movements:            {(movements['movement_mode'] == 'PASSENGER_PT').sum():,}")
+    print(f"Symmetric nearby walk connectors:  {(movements['movement_mode'] == 'PASSENGER_WALK').sum():,}")
+
+    multimodal_account = route_audit.loc[
+        route_audit["route_type"].eq(MULTIMODAL_ROUTE_TYPE)
+    ].groupby(["movement_status", "movement_reason"], dropna=False).size()
+    if not multimodal_account.empty:
+        print("\\nMultimodal Step 2 route accounting:")
+        print(multimodal_account.to_string())
+
+    movements = s3_enrich_movements(movements, work)
+    return movements, route_audit
+
+
+
+# ============================================================
+# 8. SEARCH INDEXES AND LABEL STATE
+# ============================================================
+
+
+@dataclass(frozen=True)
+class SearchState:
+    current_node: str
+    arrival_time: pd.Timestamp
+    movement_ids: tuple[str, ...]
+    movement_departures: tuple[pd.Timestamp, ...]
+    movement_arrivals: tuple[pd.Timestamp, ...]
+    visited_nodes: tuple[str, ...]
+    passenger_phase: int  # 0=not used, 1=active, 2=completed
+    passenger_pt_count: int
+    last_was_passenger: bool
+
+
+class MovementIndex:
+    def __init__(self, movements: pd.DataFrame):
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.fixed_by_origin: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self.flexible_by_origin: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+        for record in movements.to_dict("records"):
+            movement_id = clean_text(record["movement_id"])
+            self.rows[movement_id] = record
+            if bool(record["fixed_schedule"]):
+                self.fixed_by_origin[record["origin_node"]].append(record)
+            else:
+                self.flexible_by_origin[record["origin_node"]].append(record)
+
+        for origin in self.fixed_by_origin:
+            self.fixed_by_origin[origin].sort(
+                key=lambda row: (
+                    row["scheduled_departure"],
+                    row["scheduled_arrival"],
+                    row["movement_id"],
+                )
+            )
+        for origin in self.flexible_by_origin:
+            self.flexible_by_origin[origin].sort(
+                key=lambda row: (
+                    float(row["duration_min"]),
+                    float(row["distance_m"])
+                    if pd.notna(row["distance_m"])
+                    else float("inf"),
+                    row["movement_id"],
+                )
+            )
+
+
+# ============================================================
+# 9. JOURNEY SEARCH
+# ============================================================
+
+
+def node_distance_to_destinations(
+    node_id: str,
+    destination_nodes: set[str],
+    node_lookup: dict[str, dict[str, Any]],
+) -> float:
+    source = node_lookup[node_id]
+    distances = [
+        haversine_m(
+            source["latitude"],
+            source["longitude"],
+            node_lookup[destination]["latitude"],
+            node_lookup[destination]["longitude"],
+        )
+        for destination in destination_nodes
+    ]
+    return min(distances) if distances else float("inf")
+
+
+def movement_departure_arrival(
+    movement: dict[str, Any],
+    earliest_departure: pd.Timestamp,
+) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    if movement.get("route_type") == CONVENTIONAL_ROUTE_TYPE:
+        return op_s3_dispatch(movement, earliest_departure)
+    if bool(movement["fixed_schedule"]):
+        departure = pd.Timestamp(movement["scheduled_departure"])
+        arrival = pd.Timestamp(movement["scheduled_arrival"])
+        if departure < earliest_departure:
+            return None
+        return departure, arrival
+
+    departure = ceil_timestamp(
+        earliest_departure,
+        CONVENTIONAL_DISPATCH_INTERVAL_MIN,
+    )
+    arrival = departure + pd.Timedelta(minutes=float(movement["duration_min"]))
+    return departure, arrival
+
+
+
+def select_outgoing_movements(
+    state: SearchState,
+    index: MovementIndex,
+    node_lookup: dict[str, dict[str, Any]],
+    destination_nodes: set[str],
+    release_time: pd.Timestamp,
+) -> list[dict[str, Any]]:
+    current_type = node_lookup[state.current_node]["node_type"]
+
+    selected: list[dict[str, Any]] = []
+
+    # Fixed passenger departures: keep up to three earliest by destination and
+    # movement class after the applicable ready time.
+    fixed_groups: dict[tuple[str, str], int] = defaultdict(int)
+    for movement in index.fixed_by_origin.get(state.current_node, []):
+        same_passenger_continuation = (
+            state.last_was_passenger and bool(movement["passenger_component"])
+        )
+        if len(state.movement_ids) == 0:
+            earliest = release_time
+        elif same_passenger_continuation:
+            earliest = state.arrival_time
+        else:
+            earliest = state.arrival_time + pd.Timedelta(
+                minutes=handling_minutes(current_type)
+            )
+
+        if movement.get("route_type") == CONVENTIONAL_ROUTE_TYPE:
+            if op_clock(earliest) >= op_bounds(SERVICE_DATE, movement["road_release_id"])[1]: continue
+        elif pd.Timestamp(movement["scheduled_departure"]) < earliest:
+            continue
+
+        # Keep later road releases and distinct PT resource/window opportunities.
+        temporal_resource = (clean_text(movement.get("road_release_id")) if movement.get("route_type") == CONVENTIONAL_ROUTE_TYPE
+                             else (clean_text(movement.get("routing_window_id")), clean_text(movement.get("capacity_resource_fingerprint"))))
+        key = (movement["destination_node"], movement["movement_class"], temporal_resource)
+        if fixed_groups[key] >= MAX_EARLIEST_FIXED_OPTIONS_PER_DESTINATION:
+            S3_CONTEXT["search_counts"]["fixed_options_truncated"] += 1
+            continue
+        fixed_groups[key] += 1
+        selected.append(movement)
+
+    # Flexible movements are ranked toward the final destination, not simply
+    # by shortest duration, to avoid expanding every physical pair.
+    flexible = index.flexible_by_origin.get(state.current_node, [])
+    if flexible:
+        ranked = sorted(
+            flexible,
+            key=lambda movement: (
+                float(movement["duration_min"])
+                + node_distance_to_destinations(
+                    movement["destination_node"],
+                    destination_nodes,
+                    node_lookup,
+                )
+                / 500.0,
+                movement["movement_id"],
+            ),
+        )
+        S3_CONTEXT["search_counts"]["flexible_options_truncated"] += max(0,len(ranked)-MAX_FLEXIBLE_EXPANSIONS_PER_STATE)
+        selected.extend(ranked[:MAX_FLEXIBLE_EXPANSIONS_PER_STATE])
+
+    return selected
+
+
+
+def transition_passenger_state(
+    state: SearchState,
+    movement: dict[str, Any],
+) -> tuple[int, int] | None:
+    is_passenger = bool(movement["passenger_component"])
+    is_pt = bool(movement["passenger_pt_component"])
+
+    phase = state.passenger_phase
+    pt_count = state.passenger_pt_count
+
+    if is_passenger:
+        if phase == 2:
+            return None
+        if is_pt and pt_count >= MAX_PASSENGER_PT_COMPONENTS:
+            return None
+        phase = 1
+        if is_pt:
+            pt_count += 1
+    else:
+        if phase == 1:
+            phase = 2
+
+    return phase, pt_count
+
+
+def candidate_key(candidate: dict[str, Any]) -> tuple[str, ...]:
+    return (clean_text(candidate.get("start_node")), *tuple(candidate["movement_ids"]))
+
+
+def build_candidate_from_state(
+    cohort: dict[str, Any],
+    state: SearchState,
+    destination_nodes: set[str],
+    node_lookup: dict[str, dict[str, Any]],
+    delivered: bool,
+    no_dispatch: bool = False,
+) -> dict[str, Any]:
+    release_time = pd.Timestamp(cohort["release_time"])
+    end_node = state.current_node
+    end_type = node_lookup[end_node]["node_type"]
+    arrival = state.arrival_time
+
+    if delivered:
+        elapsed_min = (arrival - release_time).total_seconds() / 60.0
+        status = (
+            "DELIVERED_WITHIN_4H"
+            if elapsed_min <= EXPRESS_SERVICE_HOURS * 60.0 + 1e-9
+            else "DELIVERED_SAME_DAY_LATE"
+        )
+    else:
+        if no_dispatch:
+            status = "UNMET_NOT_DISPATCHED"
+        elif end_type == "PUDO":
+            status = "UNMET_HELD_AT_PUDO"
+        elif end_type == "HUB":
+            status = "UNMET_HELD_AT_HUB"
+        else:
+            raise ValueError(f"Unsupported end node type: {end_type}")
+
+    final_handling_min = (
+        handling_minutes(end_type) if state.movement_ids or delivered else 0.0
+    )
+    final_handling_finish = arrival + pd.Timedelta(minutes=final_handling_min)
+    remaining_distance = (
+        0.0
+        if delivered
+        else node_distance_to_destinations(end_node, destination_nodes, node_lookup)
+    )
+
+    return {
+        "cohort_id": cohort["cohort_id"],
+        "od_company_group_id": cohort["od_company_group_id"],
+        "od_id": cohort["od_id"],
+        "parcel_carrier_code": cohort["parcel_carrier_code"],
+        "parcel_company": cohort["parcel_company"],
+        "origin_endpoint_id": cohort["origin_endpoint_id"],
+        "destination_endpoint_id": cohort["destination_endpoint_id"],
+        "release_time": release_time,
+        "cohort_quantity": float(cohort["cohort_quantity"]),
+        "movement_ids": state.movement_ids,
+        "movement_departures": state.movement_departures,
+        "movement_arrivals": state.movement_arrivals,
+        "start_node": state.visited_nodes[0],
+        "end_node": end_node,
+        "end_node_type": end_type,
+        "final_transport_arrival": arrival,
+        "final_handling_finish": final_handling_finish,
+        "delivery_status": status,
+        "delivered": delivered,
+        "within_4h": status == "DELIVERED_WITHIN_4H",
+        "same_day_delivered": delivered,
+        "no_dispatch": no_dispatch,
+        "passenger_task_used": state.passenger_phase > 0,
+        "passenger_pt_components": state.passenger_pt_count,
+        "movement_count": len(state.movement_ids),
+        "remaining_distance_to_destination_m": remaining_distance,
+        "visited_nodes": state.visited_nodes,
+        "virtual_origin_hold": False,
+    }
+
+
+def build_virtual_no_dispatch_candidate(
+    cohort: dict[str, Any],
+    origin_nodes: list[str],
+    destination_nodes: set[str],
+    node_lookup: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """One capacity-free fallback held at the abstract source demand zone.
+
+    No transport or facility assignment occurs, so this option is valid in all
+    scenarios and guarantees that unmet demand never makes Step 4 infeasible.
+    """
+
+    release_time = pd.Timestamp(cohort["release_time"])
+    virtual_node = f"DEMAND_CLUSTER::{clean_text(cohort['origin_endpoint_id'])}"
+    remaining = min(
+        (
+            node_distance_to_destinations(node_id, destination_nodes, node_lookup)
+            for node_id in origin_nodes
+        ),
+        default=float("inf"),
+    )
+    distance_basis = "PHYSICAL_NODE_GEODESIC_REFERENCE"
+    if not math.isfinite(remaining):
+        endpoints = S3_CONTEXT["manifest"]["od_endpoints"].set_index("endpoint_id")
+        origin = endpoints.loc[cohort["origin_endpoint_id"]]
+        destination = endpoints.loc[cohort["destination_endpoint_id"]]
+        remaining = haversine_m(origin.latitude, origin.longitude, destination.latitude, destination.longitude)
+        distance_basis = "ORIGINAL_DEMAND_REPRESENTATIVES; NO_PHYSICAL_FACILITY_ASSIGNMENT"
+    return {
+        "cohort_id": cohort["cohort_id"],
+        "od_company_group_id": cohort["od_company_group_id"],
+        "od_id": cohort["od_id"],
+        "parcel_carrier_code": cohort["parcel_carrier_code"],
+        "parcel_company": cohort["parcel_company"],
+        "origin_endpoint_id": cohort["origin_endpoint_id"],
+        "destination_endpoint_id": cohort["destination_endpoint_id"],
+        "release_time": release_time,
+        "cohort_quantity": float(cohort["cohort_quantity"]),
+        "movement_ids": tuple(),
+        "movement_departures": tuple(),
+        "movement_arrivals": tuple(),
+        "start_node": virtual_node,
+        "end_node": virtual_node,
+        "end_node_type": "DEMAND_CLUSTER",
+        "final_transport_arrival": release_time,
+        "final_handling_finish": release_time,
+        "delivery_status": "UNMET_NOT_DISPATCHED",
+        "delivered": False,
+        "within_4h": False,
+        "same_day_delivered": False,
+        "no_dispatch": True,
+        "passenger_task_used": False,
+        "passenger_pt_components": 0,
+        "movement_count": 0,
+        "remaining_distance_to_destination_m": remaining,
+        "visited_nodes": (virtual_node,),
+        "virtual_origin_hold": True,
+        "remaining_distance_basis": distance_basis,
+        "_regime_a_eligible": True,
+        "_uses_multimodal": False,
+        "candidate_access_class": "A_COMPATIBLE",
+        "candidate_retention_slot": "NO_DISPATCH_ORIGIN_CLUSTER_FALLBACK",
+    }
+
+
+
+def annotate_candidate(
+    candidate: dict[str, Any],
+    node_lookup: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    regime_a = regime_a_hub_ownership_eligible(
+        candidate["visited_nodes"], candidate["parcel_company"], node_lookup
+    )
+    uses_multimodal = bool(candidate["passenger_task_used"])
+    candidate["_regime_a_eligible"] = regime_a
+    candidate["_uses_multimodal"] = uses_multimodal
+    candidate["candidate_access_class"] = "A_COMPATIBLE" if regime_a else "B_ONLY"
+    return candidate
+
+
+def complete_candidate_rank(candidate: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        0 if candidate["within_4h"] else 1,
+        candidate["final_transport_arrival"],
+        candidate["movement_count"],
+        candidate["movement_ids"],
+    )
+
+
+def partial_candidate_rank(candidate: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        candidate["remaining_distance_to_destination_m"],
+        -candidate["final_transport_arrival"].value,
+        candidate["movement_count"],
+        candidate["movement_ids"],
+    )
+
+
+def retain_complete_candidates(
+    candidates: list[dict[str, Any]],
+    node_lookup: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    annotated = [annotate_candidate(candidate, node_lookup) for candidate in candidates]
+    annotated.sort(key=complete_candidate_rank)
+    selected: list[dict[str, Any]] = []
+    selected_keys: set[tuple[str, ...]] = set()
+
+    slots = [
+        ("COMPLETE_A_CONVENTIONAL", lambda c: c["_regime_a_eligible"] and not c["_uses_multimodal"]),
+        ("COMPLETE_A_MULTIMODAL", lambda c: c["_regime_a_eligible"] and c["_uses_multimodal"]),
+        ("COMPLETE_B_ONLY_CONVENTIONAL", lambda c: not c["_regime_a_eligible"] and not c["_uses_multimodal"]),
+        ("COMPLETE_B_ONLY_MULTIMODAL", lambda c: not c["_regime_a_eligible"] and c["_uses_multimodal"]),
+    ]
+    for slot, predicate in slots:
+        match = next(
+            (c for c in annotated if predicate(c) and candidate_key(c) not in selected_keys),
+            None,
+        )
+        if match is not None:
+            match["candidate_retention_slot"] = slot
+            selected.append(match)
+            selected_keys.add(candidate_key(match))
+
+    for candidate in annotated:
+        if len(selected) >= MAX_COMPLETE_JOURNEYS_PER_COHORT:
+            break
+        key = candidate_key(candidate)
+        if key in selected_keys:
+            continue
+        candidate["candidate_retention_slot"] = "COMPLETE_GLOBAL_BACKUP"
+        selected.append(candidate)
+        selected_keys.add(key)
+    return selected
+
+
+def retain_partial_candidates(
+    candidates: list[dict[str, Any]],
+    node_lookup: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    annotated = [annotate_candidate(candidate, node_lookup) for candidate in candidates]
+    annotated.sort(key=partial_candidate_rank)
+    if not annotated:
+        return []
+
+    selected: list[dict[str, Any]] = []
+    selected_keys: set[tuple[str, ...]] = set()
+
+    first = next((c for c in annotated if c["_regime_a_eligible"]), annotated[0])
+    first["candidate_retention_slot"] = "PARTIAL_A_COMPATIBLE_BEST"
+    selected.append(first)
+    selected_keys.add(candidate_key(first))
+
+    if len(selected) < MAX_PARTIAL_JOURNEYS_PER_COHORT:
+        remaining = [c for c in annotated if candidate_key(c) not in selected_keys]
+        if remaining:
+            first_mode = first["_uses_multimodal"]
+            remaining.sort(
+                key=lambda c: (
+                    0 if not c["_regime_a_eligible"] else 1,
+                    0 if c["_uses_multimodal"] != first_mode else 1,
+                    partial_candidate_rank(c),
+                )
+            )
+            second = remaining[0]
+            second["candidate_retention_slot"] = "PARTIAL_DIVERSITY_OR_B_ONLY"
+            selected.append(second)
+    return selected[:MAX_PARTIAL_JOURNEYS_PER_COHORT]
+
+
+def s3_state_features(state, cohort, destinations, nodes):
+    release = pd.Timestamp(cohort["release_time"])
+    return (
+        node_distance_to_destinations(state.current_node, destinations, nodes) / 5000,
+        (state.arrival_time - release).total_seconds() / 3600,
+        (state.arrival_time.hour + state.arrival_time.minute / 60 - 7) / 10,
+        len(state.movement_ids) / MAX_MOVEMENTS_PER_JOURNEY,
+        float(state.passenger_phase == 1),
+        float(state.passenger_phase == 2),
+        float(state.passenger_pt_count),
+        float(state.last_was_passenger),
+        float(nodes[state.current_node]["node_type"] == "HUB"),
+        float(regime_a_hub_ownership_eligible(state.visited_nodes, cohort["parcel_company"], nodes)),
+    )
+
+
+def s3_rank_frontier(states, limit, cohort, destinations, nodes):
+    score = S3_CONTEXT.get("journey_ranker")
+    if score is not None and len(states) > limit:
+        x = np.asarray([s3_state_features(state, cohort, destinations, nodes) for state in states],
+                       dtype=np.float32)
+        order = np.argsort(-score(x), kind="stable")
+        S3_CONTEXT["search_counts"]["rl_ranked_frontiers"] += 1
+        return [states[i] for i in order]
+    return states
+
+
+if STEP3_USE_RL4CO:
+    class JourneyDecisionEnv(PilotDecisionEnv):
+        name = "tokyo_journey_construction"
+        feature_count = 10
+
+        def __init__(self, instance):
+            super().__init__()
+            self.cohort, self.origins, self.destinations, self.index, self.nodes, self.memo = instance
+            self.release = pd.Timestamp(self.cohort["release_time"])
+            self.cutoff = service_timestamp(TRANSPORT_ARRIVAL_CUTOFF)
+            self.choices = [s3_initial_state(origin, self.release) for origin in self.origins]
+
+        def features(self):
+            return np.asarray([
+                s3_state_features(state, self.cohort, self.destinations, self.nodes)
+                for state in self.choices
+            ], dtype=np.float32)
+
+        def advance(self, action):
+            state = self.choices[action]
+            if state.current_node in self.destinations:
+                elapsed = (state.arrival_time - self.release).total_seconds() / 3600
+                return (1.0 if elapsed <= EXPRESS_SERVICE_HOURS + 1e-12 else 0.5), True
+            if len(state.movement_ids) >= MAX_MOVEMENTS_PER_JOURNEY:
+                return 0.0, True
+            if state not in self.memo:
+                self.memo[state] = list(s3_successors(
+                    state, self.index, self.nodes, self.destinations, self.release, self.cutoff
+                ))
+            self.choices = self.memo[state]
+            return 0.0, not self.choices
+
+
+def s3_initial_state(origin, release_time):
+    return SearchState(origin, release_time, (), (), (), (origin,), 0, 0, False)
+
+
+def s3_prepare_journey_ranker(cohorts, holdout_ods, validation_ods, endpoints, index, nodes):
+    report = {"method": "ATTENTION_REINFORCE_POMO_SHARED_STARTS"}
+    ids = cohorts.od_id.astype(str)
+    training = cohorts.loc[~ids.isin(holdout_ods | validation_ods)]
+    validation = cohorts.loc[ids.isin(validation_ods)]
+    def select(frame, limit):
+        instances = []
+        for cohort in frame.sort_values("cohort_id").sample(frac=1, random_state=42).to_dict("records"):
+            origins = endpoints.get(cohort["origin_endpoint_id"], [])
+            destinations = set(endpoints.get(cohort["destination_endpoint_id"], []))
+            if origins and destinations:
+                instances.append((cohort, origins, destinations, index, nodes, {}))
+                if len(instances) >= limit:
+                    break
+        return instances
+    instances, valid = select(training, STEP3_TRAIN_COHORTS), select(validation, 24)
+    identity = ("journey-v1", S3_CONTEXT["input_contract"]["manifest_sha256"], STEP3_EXPANSION_BUDGET,
+                tuple(x[0]["cohort_id"] for x in instances), tuple(x[0]["cohort_id"] for x in valid))
+    checkpoint = OUT_ROOT_DIR / f".Step3AttentionTraining-{RUN_MODE_LABEL}.pt"
+    policy = pilot_train_attention(instances, JourneyDecisionEnv, epochs=PILOT_TRAIN_EPOCHS, validation=valid,
+                                   checkpoint=checkpoint, input_identity=identity)
+    report.update(training_cohorts=len(instances), validation_cohorts=len(valid),
+                  validation_return=policy.validation_return, heldout_od_pairs=len(holdout_ods),
+                  policy_sha256=pilot_policy_digest(policy, "STEP3_ATTENTION_POMO_V2"))
+
+    S3_CONTEXT["journey_ranker"] = policy.score_journey_chunks
+    return report
+
+
+def s3_compare_rankings(cohorts, endpoints, index, nodes, pt_segments, ranker):
+    """Compare both rankings on a common sample from the same route library."""
+    rows = []
+    previous_counts = S3_CONTEXT["search_counts"]
+    previous_query_audit = S3_CONTEXT.get("operating_road_query_audit", [])
+    previous_certificates = S3_CONTEXT.get("operating_road_certificates", {})
+    try:
+        S3_CONTEXT["operating_road_query_audit"] = []
+        S3_CONTEXT["operating_road_certificates"] = dict(previous_certificates)
+        sampled = cohorts.sort_values("cohort_id").sample(
+            n=min(STEP3_BENCHMARK_COHORTS, len(cohorts)), random_state=42
+        ).to_dict("records")
+        for i, cohort in enumerate(sampled):
+            origins = endpoints.get(cohort["origin_endpoint_id"], [])
+            destinations = endpoints.get(cohort["destination_endpoint_id"], [])
+            methods = [("original", None), ("attention", ranker)]
+            for name, score in (methods if i % 2 == 0 else methods[::-1]):
+                S3_CONTEXT["journey_ranker"] = score
+                S3_CONTEXT["search_counts"] = defaultdict(int)
+                start = time_module.perf_counter()
+                journeys = search_one_cohort(cohort, origins, destinations, index, nodes)
+                seconds = time_module.perf_counter() - start
+                complete = [j for j in journeys if j["delivered"]]
+                road_checks = S3_CONTEXT["search_counts"]["road_dispatch_checks"]
+                resource_sets = set()
+                for journey in complete:
+                    resources = set()
+                    for ident, departure, arrival in zip(
+                        journey["movement_ids"], journey["movement_departures"], journey["movement_arrivals"]
+                    ):
+                        movement = index.rows[ident]
+                        if movement["passenger_pt_component"]:
+                            resources.update(("pt", str(seg["pt_capacity_resource_key"]))
+                                             for seg in pt_segments[movement["source_route_candidate_id"]])
+                        elif movement["route_type"] == CONVENTIONAL_ROUTE_TYPE:
+                            resources.add(("road", movement["vehicle_type"], movement["origin_node"],
+                                           movement["destination_node"], str(departure), str(arrival)))
+                    resource_sets.add(frozenset(resources))
+                rows.append({
+                    "cohort_id": cohort["cohort_id"], "od_id": cohort["od_id"], "method": name,
+                    "cohort_quantity": cohort["cohort_quantity"], "complete_options": len(complete),
+                    "within_four_hours_options": sum(j["within_4h"] for j in complete),
+                    "safe_partial_options": sum(not j["delivered"] and not j["no_dispatch"] for j in journeys),
+                    "distinct_timed_paths": len({(j["movement_ids"], j["movement_departures"]) for j in complete}),
+                    "distinct_timed_transport_resource_sets": len(resource_sets),
+                    "expansion_budget": STEP3_EXPANSION_BUDGET,
+                    "expanded_states": S3_CONTEXT["search_counts"]["states_expanded"],
+                    "road_dispatch_checks": road_checks, "elapsed_seconds": seconds,
+                })
+    finally:
+        S3_CONTEXT.update(journey_ranker=ranker, search_counts=previous_counts,
+                          operating_road_query_audit=previous_query_audit,
+                          operating_road_certificates=previous_certificates)
+    benchmark = pd.DataFrame(rows)
+    destination = RUN_OUT_DIR / "Step3MatchedRankingBenchmark.csv"
+    write_csv_atomic(benchmark, destination)
+    print(f"[BENCHMARK] Paired rankings on {len(sampled)} held-out cohorts: {destination}", flush=True)
+
+
+def s3_successors(state, index, node_lookup, destination_set, release_time, cutoff):
+    outgoing = select_outgoing_movements(
+        state, index, node_lookup, destination_set, release_time
+    )
+    for movement in outgoing:
+        destination = movement["destination_node"]
+        if destination in state.visited_nodes:
+            continue
+
+        passenger_transition = transition_passenger_state(state, movement)
+        if passenger_transition is None:
+            continue
+        new_phase, new_pt_count = passenger_transition
+
+        same_passenger_continuation = (
+            state.last_was_passenger and bool(movement["passenger_component"])
+        )
+        if not state.movement_ids:
+            earliest_departure = release_time
+        elif same_passenger_continuation:
+            earliest_departure = state.arrival_time
+        else:
+            current_type = node_lookup[state.current_node]["node_type"]
+            earliest_departure = state.arrival_time + pd.Timedelta(
+                minutes=handling_minutes(current_type)
+            )
+
+        if movement.get("route_type") == CONVENTIONAL_ROUTE_TYPE:
+            S3_CONTEXT["search_counts"]["road_dispatch_checks"] += 1
+        timing = movement_departure_arrival(movement, earliest_departure)
+        if timing is None:
+            continue
+        departure, arrival = timing
+        if arrival > cutoff or departure > cutoff:
+            continue
+
+        next_state = SearchState(
+            current_node=destination,
+            arrival_time=arrival,
+            movement_ids=state.movement_ids + (movement["movement_id"],),
+            movement_departures=state.movement_departures + (departure,),
+            movement_arrivals=state.movement_arrivals + (arrival,),
+            visited_nodes=state.visited_nodes + (destination,),
+            passenger_phase=new_phase,
+            passenger_pt_count=new_pt_count,
+            last_was_passenger=bool(movement["passenger_component"]),
+        )
+
+        yield next_state
+
+
+def search_one_cohort(
+    cohort: dict[str, Any],
+    origin_nodes: list[str],
+    destination_nodes: list[str],
+    index: MovementIndex,
+    node_lookup: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    release_time = pd.Timestamp(cohort["release_time"])
+    if not origin_nodes or not destination_nodes:
+        return [build_virtual_no_dispatch_candidate(cohort, origin_nodes, set(destination_nodes), node_lookup)]
+    cutoff = service_timestamp(TRANSPORT_ARRIVAL_CUTOFF)
+    destination_set = set(destination_nodes)
+
+    complete: dict[tuple[str, ...], dict[str, Any]] = {}
+    partial: dict[tuple[str, ...], dict[str, Any]] = {}
+
+    frontier: list[SearchState] = []
+    for origin in origin_nodes:
+        initial_state = s3_initial_state(origin, release_time)
+        frontier.append(initial_state)
+        if origin in destination_set:
+            candidate = build_candidate_from_state(
+                cohort, initial_state, destination_set, node_lookup, delivered=True
+            )
+            complete[candidate_key(candidate)] = candidate
+
+    expansions = 0
+    for _depth in range(1, MAX_MOVEMENTS_PER_JOURNEY + 1):
+        next_frontier: list[SearchState] = []
+        for state in frontier:
+            if state.current_node in destination_set and state.movement_ids:
+                continue
+
+            if expansions >= STEP3_EXPANSION_BUDGET:
+                break
+            expansions += 1
+            S3_CONTEXT["search_counts"]["states_expanded"] += 1
+            for next_state in s3_successors(state, index, node_lookup, destination_set, release_time, cutoff):
+                destination = next_state.current_node
+
+                if destination in destination_set:
+                    candidate = build_candidate_from_state(
+                        cohort, next_state, destination_set, node_lookup, delivered=True
+                    )
+                    complete[candidate_key(candidate)] = candidate
+                else:
+                    candidate = build_candidate_from_state(
+                        cohort, next_state, destination_set, node_lookup, delivered=False
+                    )
+                    partial[candidate_key(candidate)] = candidate
+                    next_frontier.append(next_state)
+
+        grouped: dict[tuple[str, int, int], list[SearchState]] = defaultdict(list)
+        for state in next_frontier:
+            grouped[(state.current_node, state.passenger_phase, state.passenger_pt_count)].append(state)
+
+        pruned: list[SearchState] = []
+        for states in grouped.values():
+            states.sort(
+                key=lambda state: (
+                    state.arrival_time,
+                    node_distance_to_destinations(
+                        state.current_node, destination_set, node_lookup
+                    ),
+                    len(state.movement_ids),
+                )
+            )
+            S3_CONTEXT["search_counts"]["per_node_states_truncated"] += max(0,len(states)-3)
+            if _depth < MAX_MOVEMENTS_PER_JOURNEY:
+                states = s3_rank_frontier(states, 3, cohort, destination_set, node_lookup)
+            pruned.extend(states[:3])
+
+        pruned.sort(
+            key=lambda state: (
+                node_distance_to_destinations(
+                    state.current_node, destination_set, node_lookup
+                ),
+                state.arrival_time,
+                len(state.movement_ids),
+            )
+        )
+        S3_CONTEXT["search_counts"]["beam_states_truncated"] += max(0,len(pruned)-BEAM_WIDTH_PER_DEPTH)
+        if _depth < MAX_MOVEMENTS_PER_JOURNEY:
+            pruned = s3_rank_frontier(pruned, BEAM_WIDTH_PER_DEPTH, cohort, destination_set, node_lookup)
+        frontier = pruned[:BEAM_WIDTH_PER_DEPTH]
+        if not frontier:
+            break
+
+    complete_candidates = retain_complete_candidates(list(complete.values()), node_lookup)
+    partial_candidates = retain_partial_candidates(list(partial.values()), node_lookup)
+    S3_CONTEXT["search_counts"]["complete_candidates_not_retained"] += max(0,len(complete)-len(complete_candidates))
+    S3_CONTEXT["search_counts"]["partial_candidates_not_retained"] += max(0,len(partial)-len(partial_candidates))
+    no_dispatch = build_virtual_no_dispatch_candidate(
+        cohort, origin_nodes, destination_set, node_lookup
+    )
+    return complete_candidates + partial_candidates + [no_dispatch]
+
+
+
+# ============================================================
+# 10. SCENARIO ELIGIBILITY AND RESOURCE COEFFICIENTS
+# ============================================================
+
+
+def regime_a_hub_ownership_eligible(
+    visited_nodes: Iterable[str],
+    parcel_company: str,
+    node_lookup: dict[str, dict[str, Any]],
+) -> bool:
+    for node_id in visited_nodes:
+        metadata = node_lookup[node_id]
+        if metadata["node_type"] == "HUB":
+            if normalize_company(metadata["company"]) != normalize_company(parcel_company):
+                return False
+    return True
+
+
+def pt_segment_capacity(mode: Any) -> float:
+    normalized = normalize_mode(mode)
+    if normalized == "BUS":
+        return BUS_SEGMENT_CAPACITY
+    if normalized == "TRAIN":
+        return TRAIN_SEGMENT_CAPACITY
+    raise ValueError(f"Unsupported PT segment mode: {mode}")
+
+
+def prepare_pt_segment_index(
+    pt_segments: pd.DataFrame,
+) -> dict[str, list[dict[str, Any]]]:
+    work = pt_segments.copy()
+    require_columns(work, {"pt_capacity_resource_key", "from_stop_sequence", "to_stop_sequence", "exact_boarded_ride_id"}, "2M scheduled resource identity")
+    work["route_candidate_id"] = work["route_candidate_id"].map(clean_text)
+    service_dates = (
+        work["service_date"]
+        if "service_date" in work.columns
+        else pd.Series(SERVICE_DATE, index=work.index)
+    )
+    work["scheduled_departure_time"] = parse_service_datetime_series(
+        work["scheduled_departure_time"], service_dates
+    )
+    work["scheduled_arrival_time"] = parse_service_datetime_series(
+        work["scheduled_arrival_time"], service_dates
+    )
+
+    invalid = (
+        work["route_candidate_id"].eq("")
+        | work["scheduled_departure_time"].isna()
+        | work["scheduled_arrival_time"].isna()
+        | work["scheduled_arrival_time"].lt(work["scheduled_departure_time"])
+    )
+    if invalid.any():
+        examples = work.loc[
+            invalid,
+            ["route_candidate_id", "scheduled_departure_time", "scheduled_arrival_time"],
+        ].head(10)
+        raise ValueError(
+            f"{int(invalid.sum()):,} PT elementary segments have invalid deterministic timestamps.\\n"
+            + examples.to_string(index=False)
+        )
+
+    output: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in work.to_dict("records"):
+        output[record["route_candidate_id"]].append(record)
+
+    for route_id in output:
+        output[route_id].sort(
+            key=lambda record: (
+                record.get("scheduled_departure_time", pd.NaT),
+                record.get("leg_index", 0),
+                record.get("elementary_segment_sequence", 0),
+            )
+        )
+    return dict(output)
+
+
+
+def materialize_candidate(
+    candidate: dict[str, Any],
+    movement_index: MovementIndex,
+    node_lookup: dict[str, dict[str, Any]],
+    pt_segment_index: dict[str, list[dict[str, Any]]],
+) -> tuple[
+    dict[str, Any],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    journey_id = "S3J::" + stable_hash(
+        candidate["cohort_id"],
+        candidate["start_node"],
+        candidate["movement_ids"],
+        candidate["delivery_status"],
+        length=20,
+    )
+
+    movement_rows: list[dict[str, Any]] = []
+    node_rows: list[dict[str, Any]] = []
+    pt_rows: list[dict[str, Any]] = []
+    vehicle_rows: list[dict[str, Any]] = []
+    resource_capacities: list[float] = []
+
+    movement_records = [
+        movement_index.rows[movement_id] for movement_id in candidate["movement_ids"]
+    ]
+
+    for movement_index_number, movement in enumerate(movement_records, start=1):
+        departure = candidate["movement_departures"][movement_index_number - 1]
+        arrival = candidate["movement_arrivals"][movement_index_number - 1]
+        if movement["route_type"] == CONVENTIONAL_ROUTE_TYPE:
+            movement = op_s3_emitted_road(movement, departure, arrival)
+            s3_require(movement["vehicle_type"] == movement["vehicle_profile"], "Journey reclassified a road vehicle")
+        movement_rows.append(
+            {
+                "journey_id": journey_id,
+                "cohort_id": candidate["cohort_id"],
+                "movement_sequence": movement_index_number,
+                "movement_id": movement["movement_id"],
+                "source_route_candidate_id": movement["source_route_candidate_id"],
+                "route_type": movement["route_type"],
+                "movement_class": movement["movement_class"],
+                "movement_mode": movement["movement_mode"],
+                "vehicle_type": movement["vehicle_type"],
+                "origin_node": movement["origin_node"],
+                "destination_node": movement["destination_node"],
+                "departure_time": departure,
+                "arrival_time": arrival,
+                "duration_min": (arrival - departure).total_seconds() / 60.0,
+                "distance_m": movement["distance_m"],
+                "distance_source": movement.get("distance_source", ""),
+                "pt_walk_distance_m": movement.get("pt_walk_distance_m", 0.0),
+                "pt_bus_distance_m": movement.get("pt_bus_distance_m", 0.0),
+                "pt_train_distance_m": movement.get("pt_train_distance_m", 0.0),
+                "passenger_component": movement["passenger_component"],
+                "passenger_pt_component": movement["passenger_pt_component"],
+                "road_release_id": movement.get("road_release_id"),
+                "road_period_start_datetime": movement.get("road_period_start_datetime"),
+                "road_period_end_datetime": movement.get("road_period_end_datetime"),
+                "road_actual_departure_certified": movement.get("road_actual_departure_certified",False),
+                "road_seed_certificate_reused": movement.get("road_seed_certificate_reused",False),
+                "road_route_cache_key": movement.get("road_route_cache_key", ""),
+                "road_actual_geometry_wkt": movement.get("road_actual_geometry_wkt"),
+                "vehicle_profile": movement.get("vehicle_profile"),
+                "path_id": movement.get("path_id"),
+                "road_departure_validation_scope": movement.get("road_departure_validation_scope"),
+                "boarding_buffer_time_min": movement.get("boarding_buffer_time_min"),
+                "zero_time_connection_count": movement.get("zero_time_connection_count"),
+                "network_distance_proxy_used": movement["network_distance_proxy_used"],
+                "walk_pair_id": movement.get("walk_pair_id", ""),
+            }
+        )
+
+        if movement["vehicle_type"] in {"VAN", "TRUCK"}:
+            vehicle_capacity = VAN_CAPACITY if movement["vehicle_type"] == "VAN" else TRUCK_CAPACITY
+            resource_capacities.append(vehicle_capacity)
+            vehicle_rows.append(
+                {
+                    "journey_id": journey_id,
+                    "cohort_id": candidate["cohort_id"],
+                    "parcel_company": candidate["parcel_company"],
+                    "fleet_operator_company": candidate["parcel_company"],
+                    "vehicle_type": movement["vehicle_type"],
+                    "vehicle_capacity": vehicle_capacity,
+                    "movement_id": movement["movement_id"],
+                    "resource_start_time": departure,
+                    "resource_end_time": arrival,
+                    "resource_interval_min": (arrival - departure).total_seconds() / 60.0,
+                }
+            )
+
+        if movement["passenger_pt_component"]:
+            base_route_id = movement["source_route_candidate_id"]
+            for segment in pt_segment_index.get(base_route_id, []):
+                mode = normalize_mode(segment.get("transport_mode"))
+                capacity = pt_segment_capacity(mode)
+                resource_capacities.append(capacity)
+                scheduled_departure = pd.Timestamp(segment["scheduled_departure_time"])
+                scheduled_arrival = pd.Timestamp(segment["scheduled_arrival_time"])
+                resource_id = "PT::" + clean_text(segment["pt_capacity_resource_key"])
+                s3_require(resource_id != "PT::", "Missing physical PT resource key")
+                pt_rows.append(
+                    {
+                        "journey_id": journey_id,
+                        "cohort_id": candidate["cohort_id"],
+                        "movement_id": movement["movement_id"],
+                        "route_candidate_id": base_route_id,
+                        "pt_resource_id": resource_id,
+                        "transport_mode": mode,
+                        "feed_id": clean_text(segment.get("feed_id")),
+                        "gtfs_trip_id": clean_text(segment.get("gtfs_trip_id")),
+                        "from_stop_id": clean_text(segment.get("from_stop_id")),
+                        "to_stop_id": clean_text(segment.get("to_stop_id")),
+                        "pt_capacity_resource_key": segment["pt_capacity_resource_key"],
+                        "exact_boarded_ride_id": segment["exact_boarded_ride_id"],
+                        "from_stop_sequence": int(float(segment["from_stop_sequence"])),
+                        "to_stop_sequence": int(float(segment["to_stop_sequence"])),
+                        "service_date": pd.Timestamp(segment["service_date"]).normalize(),
+                        "scheduled_departure_time": scheduled_departure,
+                        "scheduled_arrival_time": scheduled_arrival,
+                        "segment_capacity": capacity,
+                    }
+                )
+
+    release_time = pd.Timestamp(candidate["release_time"])
+    cutoff = service_timestamp(TRANSPORT_ARRIVAL_CUTOFF)
+    start_node = candidate["start_node"]
+    virtual_origin_hold = bool(candidate.get("virtual_origin_hold", False))
+
+    if movement_records:
+        first_departure = candidate["movement_departures"][0]
+        if first_departure > release_time:
+            node_meta = node_lookup[start_node]
+            node_rows.append(
+                {
+                    "journey_id": journey_id,
+                    "cohort_id": candidate["cohort_id"],
+                    "node_id": start_node,
+                    "node_type": node_meta["node_type"],
+                    "occupancy_reason": "ORIGIN_WAITING",
+                    "occupancy_start_time": release_time,
+                    "occupancy_end_time": first_departure,
+                    "node_capacity": node_meta["simultaneous_capacity"],
+                }
+            )
+            resource_capacities.append(float(node_meta["simultaneous_capacity"]))
+    elif candidate["delivered"] and not virtual_origin_hold:
+        node_meta = node_lookup[start_node]
+        final_end = candidate["final_handling_finish"]
+        if final_end > release_time:
+            node_rows.append(
+                {
+                    "journey_id": journey_id,
+                    "cohort_id": candidate["cohort_id"],
+                    "node_id": start_node,
+                    "node_type": node_meta["node_type"],
+                    "occupancy_reason": "ZERO_MOVEMENT_FINAL_DELIVERY_HANDLING",
+                    "occupancy_start_time": release_time,
+                    "occupancy_end_time": final_end,
+                    "node_capacity": node_meta["simultaneous_capacity"],
+                }
+            )
+            resource_capacities.append(float(node_meta["simultaneous_capacity"]))
+    elif not virtual_origin_hold:
+        node_meta = node_lookup[start_node]
+        node_rows.append(
+            {
+                "journey_id": journey_id,
+                "cohort_id": candidate["cohort_id"],
+                "node_id": start_node,
+                "node_type": node_meta["node_type"],
+                "occupancy_reason": "NO_DISPATCH_HELD_TO_EOD",
+                "occupancy_start_time": release_time,
+                "occupancy_end_time": cutoff,
+                "node_capacity": node_meta["simultaneous_capacity"],
+            }
+        )
+        resource_capacities.append(float(node_meta["simultaneous_capacity"]))
+
+    for idx, movement in enumerate(movement_records):
+        arrival = candidate["movement_arrivals"][idx]
+        node_id = movement["destination_node"]
+        node_meta = node_lookup[node_id]
+        is_last = idx == len(movement_records) - 1
+
+        if not is_last:
+            next_movement = movement_records[idx + 1]
+            next_departure = candidate["movement_departures"][idx + 1]
+            same_passenger_continuation = (
+                bool(movement["passenger_component"])
+                and bool(next_movement["passenger_component"])
+            )
+            if not same_passenger_continuation and next_departure > arrival:
+                node_rows.append(
+                    {
+                        "journey_id": journey_id,
+                        "cohort_id": candidate["cohort_id"],
+                        "node_id": node_id,
+                        "node_type": node_meta["node_type"],
+                        "occupancy_reason": "INTERMEDIATE_HANDOVER_WAIT",
+                        "occupancy_start_time": arrival,
+                        "occupancy_end_time": next_departure,
+                        "node_capacity": node_meta["simultaneous_capacity"],
+                    }
+                )
+                resource_capacities.append(float(node_meta["simultaneous_capacity"]))
+        else:
+            if candidate["delivered"]:
+                final_end = candidate["final_handling_finish"]
+                reason = "FINAL_DELIVERY_HANDLING"
+            else:
+                terminal_handling_end = arrival + pd.Timedelta(
+                    minutes=handling_minutes(node_meta["node_type"])
+                )
+                final_end = max(cutoff, terminal_handling_end)
+                reason = "SAFE_PARTIAL_HELD_TO_EOD"
+
+            if final_end > arrival:
+                node_rows.append(
+                    {
+                        "journey_id": journey_id,
+                        "cohort_id": candidate["cohort_id"],
+                        "node_id": node_id,
+                        "node_type": node_meta["node_type"],
+                        "occupancy_reason": reason,
+                        "occupancy_start_time": arrival,
+                        "occupancy_end_time": final_end,
+                        "node_capacity": node_meta["simultaneous_capacity"],
+                    }
+                )
+                resource_capacities.append(float(node_meta["simultaneous_capacity"]))
+
+    resource_upper_bound = (
+        min(resource_capacities)
+        if resource_capacities
+        else float(candidate["cohort_quantity"])
+    )
+    quantity_upper_bound = min(float(candidate["cohort_quantity"]), float(resource_upper_bound))
+
+    regime_a_eligible = bool(candidate.get("_regime_a_eligible", True))
+    uses_multimodal = bool(candidate.get("_uses_multimodal", candidate["passenger_task_used"]))
+
+    scenario_flags: dict[str, bool] = {}
+    for scenario_id, metadata in SCENARIOS.items():
+        access_ok = (
+            regime_a_eligible
+            if metadata["access_regime"] == "A_COMPANY_HUBS_SHARED_PUDOS"
+            else True
+        )
+        mode_ok = metadata["allow_multimodal"] or not uses_multimodal
+        scenario_flags[f"eligible_{scenario_id.lower()}"] = bool(access_ok and mode_ok)
+
+    journey_row = {
+        "journey_id": journey_id,
+        "cohort_id": candidate["cohort_id"],
+        "od_company_group_id": candidate["od_company_group_id"],
+        "od_id": candidate["od_id"],
+        "parcel_carrier_code": candidate["parcel_carrier_code"],
+        "parcel_company": candidate["parcel_company"],
+        "origin_endpoint_id": candidate["origin_endpoint_id"],
+        "destination_endpoint_id": candidate["destination_endpoint_id"],
+        "physical_start_node": "" if virtual_origin_hold else candidate["start_node"],
+        "origin_hold_node": candidate["start_node"],
+        "end_node": candidate["end_node"],
+        "end_node_type": candidate["end_node_type"],
+        "virtual_origin_hold": virtual_origin_hold,
+        "release_time": candidate["release_time"],
+        "cohort_quantity": candidate["cohort_quantity"],
+        "final_transport_arrival": candidate["final_transport_arrival"],
+        "final_handling_finish": candidate["final_handling_finish"],
+        "delivery_status": candidate["delivery_status"],
+        "delivered": candidate["delivered"],
+        "within_4h": candidate["within_4h"],
+        "same_day_delivered": candidate["same_day_delivered"],
+        "no_dispatch": candidate["no_dispatch"],
+        "passenger_task_used": candidate["passenger_task_used"],
+        "passenger_pt_components": candidate["passenger_pt_components"],
+        "movement_count": candidate["movement_count"],
+        "movement_id_sequence": "|".join(candidate["movement_ids"]),
+        "visited_node_sequence": "|".join(candidate["visited_nodes"]),
+        "remaining_distance_to_destination_m": candidate["remaining_distance_to_destination_m"],
+        "candidate_access_class": candidate.get("candidate_access_class", ""),
+        "candidate_retention_slot": candidate.get("candidate_retention_slot", ""),
+        "regime_a_company_hub_eligible": regime_a_eligible,
+        "regime_b_shared_hub_eligible": True,
+        "uses_multimodal": uses_multimodal,
+        "candidate_search_exhaustive": False,
+        "global_transport_infeasibility_proven": False,
+        "aggregate_capacity_feasibility_certified": False,
+        "remaining_distance_basis": candidate.get("remaining_distance_basis", "PHYSICAL_NODE_GEODESIC_REFERENCE"),
+        "journey_resource_upper_bound": resource_upper_bound,
+        "journey_quantity_upper_bound": quantity_upper_bound,
+        "transport_arrival_cutoff": service_timestamp(TRANSPORT_ARRIVAL_CUTOFF),
+        **scenario_flags,
+    }
+    for record in movement_rows:
+        record["pt_reference_co2_kg_per_passenger"] = (float(record.get("pt_train_distance_m",0))*.017+float(record.get("pt_bus_distance_m",0))*.063)/1000
+        record["pt_reference_co2_basis"] = "MLIT_PASSENGER_REFERENCE; PARCEL_ALLOCATION_DEFERRED"
+    journey_row["pt_reference_co2_kg_per_passenger"] = sum(record["pt_reference_co2_kg_per_passenger"] for record in movement_rows)
+    journey_row["pt_reference_co2_basis"] = "MLIT_PASSENGER_REFERENCE; PARCEL_ALLOCATION_DEFERRED"
+    return journey_row, movement_rows, node_rows, pt_rows, vehicle_rows
+
+
+
+# ============================================================
+# 11. GROUP PROCESSING, RESUME, AND PART WRITING
+# ============================================================
+
+
+def group_marker_path(group_id: str) -> Path:
+    return GROUP_MARKERS_DIR / f"{stable_hash(group_id, length=24)}.json"
+
+
+def completed_group_ids() -> set[str]:
+    if FORCE_RERUN or not GROUP_MARKERS_DIR.exists(): return set()
+    return s3_committed_batches()[0]
+
+
+
+def write_part(table: pd.DataFrame, directory: Path, part_number: int) -> Path | None:
+    if table.empty:
+        return None
+    path = directory / f"part_{part_number:06d}.parquet"
+    write_parquet_atomic(table, path)
+    return path
+
+
+def deterministic_bucket_order(values: Iterable[str], salt: str) -> list[str]:
+    return sorted(
+        values,
+        key=lambda value: (int(stable_hash(salt, value, length=16), 16), value),
+    )
+
+
+def round_robin_stratified_selection(
+    table: pd.DataFrame,
+    count: int,
+    strata_columns: list[str],
+    salt: str,
+) -> list[str]:
+    if count <= 0 or table.empty:
+        return []
+    buckets: dict[tuple[Any, ...], list[str]] = {}
+    for key, group in table.groupby(strata_columns, dropna=False, sort=True):
+        if not isinstance(key, tuple):
+            key = (key,)
+        buckets[key] = deterministic_bucket_order(
+            group["od_company_group_id"].tolist(), f"{salt}::{key}"
+        )
+
+    selected: list[str] = []
+    keys = sorted(buckets, key=str)
+    while len(selected) < count:
+        advanced = False
+        for key in keys:
+            if buckets[key] and len(selected) < count:
+                selected.append(buckets[key].pop(0))
+                advanced = True
+        if not advanced:
+            break
+    return selected
+
+
+def multimodal_structural_route_sets(
+    endpoint_to_nodes: dict[str, list[str]],
+    movement_index: MovementIndex,
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    pt_by_origin: dict[str, set[str]] = defaultdict(set)
+    pt_by_destination: dict[str, set[str]] = defaultdict(set)
+    incoming_flexible: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    for movement in movement_index.rows.values():
+        if bool(movement["passenger_pt_component"]):
+            route_id = clean_text(movement["source_route_candidate_id"])
+            pt_by_origin[movement["origin_node"]].add(route_id)
+            pt_by_destination[movement["destination_node"]].add(route_id)
+        elif not bool(movement["passenger_pt_component"]):
+            incoming_flexible[movement["destination_node"]].append(movement)
+
+    start_sets: dict[str, set[str]] = {}
+    end_sets: dict[str, set[str]] = {}
+    for endpoint_id, nodes in endpoint_to_nodes.items():
+        start_routes: set[str] = set()
+        end_routes: set[str] = set()
+        for node in nodes:
+            start_routes.update(pt_by_origin.get(node, set()))
+            end_routes.update(pt_by_destination.get(node, set()))
+            connectors = [m for m in movement_index.fixed_by_origin.get(node, []) if not bool(m["passenger_pt_component"])] + movement_index.flexible_by_origin.get(node, [])
+            for movement in connectors:
+                start_routes.update(pt_by_origin.get(movement["destination_node"], set()))
+            for movement in incoming_flexible.get(node, []):
+                end_routes.update(pt_by_destination.get(movement["origin_node"], set()))
+        start_sets[endpoint_id] = start_routes
+        end_sets[endpoint_id] = end_routes
+    return start_sets, end_sets
+
+
+
+def select_run_group_ids(
+    cohorts: pd.DataFrame,
+    endpoint_to_nodes: dict[str, list[str]],
+    movement_index: MovementIndex,
+) -> tuple[list[str], pd.DataFrame]:
+    group_table = (
+        cohorts.sort_values("release_time")
+        .drop_duplicates("od_company_group_id")
+        [[
+            "od_company_group_id",
+            "od_id",
+            "parcel_carrier_code",
+            "origin_endpoint_id",
+            "destination_endpoint_id",
+            "origin_endpoint_type",
+            "destination_endpoint_type",
+            "daily_parcel_demand",
+        ]]
+        .copy()
+    )
+    group_table["od_pattern"] = (
+        group_table["origin_endpoint_type"].map(clean_text).str.upper()
+        + "->"
+        + group_table["destination_endpoint_type"].map(clean_text).str.upper()
+    )
+    try:
+        group_table["demand_band"] = pd.qcut(
+            group_table["daily_parcel_demand"].rank(method="first"),
+            q=3,
+            labels=["LOW", "MEDIUM", "HIGH"],
+        ).astype(str)
+    except ValueError:
+        group_table["demand_band"] = "ALL"
+
+    if RUN_FULL_PRODUCTION or TEST_MAX_OD_COMPANY_GROUPS is None:
+        group_table["multimodal_structural_candidate"] = False
+        group_table["selection_reason"] = "FULL_SCOPE_ALL_GROUPS" if RUN_FULL_PRODUCTION else "PILOT_SCOPE_ALL_GROUPS"
+        return group_table["od_company_group_id"].tolist(), group_table
+
+    start_sets, end_sets = multimodal_structural_route_sets(
+        endpoint_to_nodes, movement_index
+    )
+    group_table["multimodal_structural_candidate"] = group_table.apply(
+        lambda row: bool(
+            start_sets.get(row["origin_endpoint_id"], set())
+            & end_sets.get(row["destination_endpoint_id"], set())
+        ),
+        axis=1,
+    )
+
+    target_count = min(TEST_MAX_OD_COMPANY_GROUPS, len(group_table))
+    multimodal_pool = group_table.loc[
+        group_table["multimodal_structural_candidate"]
+    ].copy()
+    multimodal_count = min(TEST_TARGET_MULTIMODAL_GROUPS, target_count, len(multimodal_pool))
+    selected_multimodal = round_robin_stratified_selection(
+        multimodal_pool,
+        multimodal_count,
+        ["parcel_carrier_code", "od_pattern", "demand_band"],
+        "STEP3_TEST_MULTIMODAL",
+    )
+
+    remaining_count = target_count - len(selected_multimodal)
+    remaining_pool = group_table.loc[
+        ~group_table["od_company_group_id"].isin(selected_multimodal)
+    ].copy()
+    selected_stratified = round_robin_stratified_selection(
+        remaining_pool,
+        remaining_count,
+        ["parcel_carrier_code", "od_pattern", "demand_band"],
+        "STEP3_TEST_GENERAL",
+    )
+    selected = selected_multimodal + selected_stratified
+
+    selected_table = group_table.loc[
+        group_table["od_company_group_id"].isin(selected)
+    ].copy()
+    selected_table["selection_reason"] = np.where(
+        selected_table["od_company_group_id"].isin(selected_multimodal),
+        "TARGETED_MULTIMODAL_STRUCTURAL",
+        "GENERAL_STRATIFIED",
+    )
+    order = {group_id: index for index, group_id in enumerate(selected)}
+    selected_table["selection_order"] = selected_table["od_company_group_id"].map(order)
+    selected_table = selected_table.sort_values("selection_order").reset_index(drop=True)
+    return selected, selected_table
+
+
+def process_groups(
+    cohorts: pd.DataFrame,
+    selected_group_ids: list[str],
+    endpoint_to_nodes: dict[str, list[str]],
+    movement_index: MovementIndex,
+    node_lookup: dict[str, dict[str, Any]],
+    pt_segment_index: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    banner("STEP 3D-3F — COMPOSE COMPLETE AND SAFE PARTIAL JOURNEYS")
+
+    completed = completed_group_ids()
+    group_ids = list(selected_group_ids)
+    remaining = [group_id for group_id in group_ids if group_id not in completed]
+
+    print(f"Groups selected:           {len(group_ids):,}")
+    print(f"Groups already completed: {len(group_ids) - len(remaining):,}")
+    print(f"Groups remaining:         {len(remaining):,}")
+    print(f"Run mode:                 {RUN_MODE_LABEL}")
+
+    audit_summaries: list[dict[str, Any]] = []
+    start_clock = time_module.time()
+
+    existing_part_numbers = []
+    for directory in [
+        JOURNEY_PARTS_DIR,
+        MOVEMENT_USE_PARTS_DIR,
+        NODE_OCCUPANCY_PARTS_DIR,
+        PT_USE_PARTS_DIR,
+        VEHICLE_USE_PARTS_DIR,
+    ]:
+        for path in directory.glob("part_*.parquet"):
+            match = re.search(r"part_(\\d+)\\.parquet$", path.name)
+            if match:
+                existing_part_numbers.append(int(match.group(1)))
+    next_part_number = max(existing_part_numbers, default=0) + 1
+
+    for batch_start in range(0, len(remaining), GROUPS_PER_PART):
+        selected_groups = remaining[batch_start : batch_start + GROUPS_PER_PART]
+        part_number = next_part_number + batch_start // GROUPS_PER_PART
+
+        journey_rows: list[dict[str, Any]] = []
+        movement_rows: list[dict[str, Any]] = []
+        node_rows: list[dict[str, Any]] = []
+        pt_rows: list[dict[str, Any]] = []
+        vehicle_rows: list[dict[str, Any]] = []
+        pending_markers: list[tuple[str, dict[str, Any]]] = []
+
+        for group_id in selected_groups:
+            search_before = dict(S3_CONTEXT["search_counts"])
+            group_cohorts = cohorts.loc[
+                cohorts["od_company_group_id"].eq(group_id)
+            ].sort_values("release_time")
+            group_missing_mapping = False
+            group_journey_count = 0
+            group_cohort_count = 0
+            status_counts: dict[str, int] = defaultdict(int)
+
+            for cohort in group_cohorts.to_dict("records"):
+                group_cohort_count += 1
+                origin_nodes = endpoint_to_nodes.get(clean_text(cohort["origin_endpoint_id"]), [])
+                destination_nodes = endpoint_to_nodes.get(clean_text(cohort["destination_endpoint_id"]), [])
+                if not origin_nodes or not destination_nodes:
+                    group_missing_mapping = True  # Preserve the cohort through its virtual no-dispatch fallback.
+
+                candidates = search_one_cohort(
+                    cohort, origin_nodes, destination_nodes, movement_index, node_lookup
+                )
+                for candidate in candidates:
+                    (
+                        journey_row,
+                        candidate_movements,
+                        candidate_nodes,
+                        candidate_pt,
+                        candidate_vehicles,
+                    ) = materialize_candidate(
+                        candidate, movement_index, node_lookup, pt_segment_index
+                    )
+                    journey_rows.append(journey_row)
+                    movement_rows.extend(candidate_movements)
+                    node_rows.extend(candidate_nodes)
+                    pt_rows.extend(candidate_pt)
+                    vehicle_rows.extend(candidate_vehicles)
+                    group_journey_count += 1
+                    status_counts[journey_row["delivery_status"]] += 1
+
+            marker_payload = {
+                "run_signature": S3_CONTEXT["run_signature"],
+                "part_number": part_number,
+                "batch_group_ids": selected_groups,
+                "search_counts": {key:value-search_before.get(key,0) for key,value in S3_CONTEXT["search_counts"].items()},
+                "status": "COMPLETE",
+                "run_mode": RUN_MODE_LABEL,
+                "od_company_group_id": group_id,
+                "cohort_count": group_cohort_count,
+                "journey_count": group_journey_count,
+                "missing_endpoint_mapping": group_missing_mapping,
+                "delivery_status_counts": dict(status_counts),
+                "completed_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            pending_markers.append((group_id, marker_payload))
+            audit_summaries.append(
+                {
+                    "od_company_group_id": group_id,
+                    "cohort_count": group_cohort_count,
+                    "journey_count": group_journey_count,
+                    "missing_endpoint_mapping": group_missing_mapping,
+                    **{f"status_{key}": value for key, value in status_counts.items()},
+                }
+            )
+
+        journey_df = pd.DataFrame(journey_rows)
+        movement_df = pd.DataFrame(movement_rows)
+        node_df = pd.DataFrame(node_rows)
+        pt_df = pd.DataFrame(pt_rows)
+        vehicle_df = pd.DataFrame(vehicle_rows)
+
+        write_part(journey_df, JOURNEY_PARTS_DIR, part_number)
+        write_part(movement_df, MOVEMENT_USE_PARTS_DIR, part_number)
+        write_part(node_df, NODE_OCCUPANCY_PARTS_DIR, part_number)
+        write_part(pt_df, PT_USE_PARTS_DIR, part_number)
+        write_part(vehicle_df, VEHICLE_USE_PARTS_DIR, part_number)
+
+        part_hashes = s3_marker_parts(part_number)
+        for group_id, marker_payload in pending_markers:
+            marker_payload["part_hashes"] = part_hashes
+            write_json_atomic(marker_payload, group_marker_path(group_id))
+
+        S3_CONTEXT.pop("commits", None)
+        elapsed = time_module.time() - start_clock
+        completed_now = min(batch_start + len(selected_groups), len(remaining))
+        print(
+            f"Part {part_number:>4}: groups {completed_now:>6,}/{len(remaining):,} | "
+            f"journeys {len(journey_df):>9,} | elapsed {elapsed / 60.0:,.1f} min"
+        )
+        del journey_df, movement_df, node_df, pt_df, vehicle_df
+        gc.collect()
+
+        if MAX_RUNTIME_HOURS is not None and elapsed / 3600.0 >= MAX_RUNTIME_HOURS:
+            print("Runtime guard reached. Rerun with FORCE_RERUN=False to resume.")
+            break
+
+    return audit_summaries
+
+
+
+# ============================================================
+# 12. CONSOLIDATE PARTS OUT OF CORE
+# ============================================================
+
+
+def consolidate_parquet_parts(parts_dir: Path, output_path: Path) -> bool:
+    _, committed = s3_committed_batches()
+    files = [path for path in sorted(parts_dir.glob("part_*.parquet")) if int(path.stem.split("_")[1]) in committed]
+    if not files:
+        output_path.unlink(missing_ok=True)
+        return False
+
+    connection = duckdb.connect(database=":memory:")
+    connection.execute("PRAGMA threads=4")
+    connection.execute("PRAGMA preserve_insertion_order=false")
+    paths_sql = ",".join(
+        "'" + str(path).replace("'", "''") + "'" for path in files
+    )
+    temporary = output_path.with_suffix(output_path.suffix + ".tmp")
+    temporary.unlink(missing_ok=True)
+    temporary_sql = str(temporary).replace("'", "''")
+    query = (
+        f"COPY (SELECT * FROM read_parquet([{paths_sql}], union_by_name=true)) "
+        f"TO '{temporary_sql}' "
+        "(FORMAT PARQUET, COMPRESSION ZSTD)"
+    )
+    connection.execute(query)
+    connection.close()
+    temporary.replace(output_path)
+    return True
+
+
+
+def consolidate_outputs() -> None:
+    banner("CONSOLIDATE STEP 3 PARTS")
+    outputs = [
+        (JOURNEY_PARTS_DIR, OUT_JOURNEYS),
+        (MOVEMENT_USE_PARTS_DIR, OUT_JOURNEY_MOVEMENTS),
+        (NODE_OCCUPANCY_PARTS_DIR, OUT_NODE_OCCUPANCY),
+        (PT_USE_PARTS_DIR, OUT_PT_USE),
+        (VEHICLE_USE_PARTS_DIR, OUT_VEHICLE_USE),
+    ]
+    for parts_dir, output in outputs:
+        created = consolidate_parquet_parts(parts_dir, output)
+        print(f"{output.name:<48} {'CREATED' if created else 'NO ROWS'}")
+
+
+# ============================================================
+# 13. AUDIT
+# ============================================================
+
+
+def parquet_scalar(path: Path, expression: str) -> Any:
+    if not path.is_file():
+        return 0
+    connection = duckdb.connect(database=":memory:")
+    escaped = str(path).replace("'", "''")
+    value = connection.execute(
+        f"SELECT {expression} FROM read_parquet('{escaped}')"
+    ).fetchone()[0]
+    connection.close()
+    return value
+
+
+def build_audit(
+    all_cohorts: pd.DataFrame,
+    run_cohorts: pd.DataFrame,
+    selected_group_ids: list[str],
+    processed_group_count: int,
+    nodes: pd.DataFrame,
+    movements: pd.DataFrame,
+    endpoint_mapping: pd.DataFrame,
+    movement_route_audit: pd.DataFrame,
+) -> pd.DataFrame:
+    records: list[dict[str, Any]] = []
+
+    def add(section: str, metric: str, value: Any, status: str = "INFO", expected: str = "", detail: str = "") -> None:
+        records.append({
+            "section": section,
+            "metric": metric,
+            "value": value,
+            "status": status,
+            "expected": expected,
+            "detail": detail,
+        })
+
+    def check(section: str, metric: str, condition: bool, value: Any, expected: str, detail: str = "") -> None:
+        add(section, metric, value, "PASS" if condition else "FAIL", expected, detail)
+
+    add("RUN", "run_mode", RUN_MODE_LABEL)
+    add("INPUT", "universe_parcel_cohort_rows", len(all_cohorts))
+    add("INPUT", "universe_od_company_groups", all_cohorts["od_company_group_id"].nunique())
+    add("INPUT", "run_parcel_cohort_rows", len(run_cohorts))
+    add("INPUT", "selected_od_company_groups", len(selected_group_ids))
+    add("INPUT", "processed_od_company_groups", processed_group_count)
+    add("INPUT", "logistics_nodes", len(nodes))
+    add("INPUT", "endpoint_mapping_rows", len(endpoint_mapping))
+    add("INPUT", "movement_library_rows", len(movements))
+    add("INPUT", "step2_route_accounting_rows", len(movement_route_audit))
+    add("PARAMETER", "release_epoch_count", EXPECTED_RELEASE_EPOCHS)
+    add("PARAMETER", "transport_arrival_cutoff", TRANSPORT_ARRIVAL_CUTOFF)
+    add("PARAMETER", "express_service_hours", EXPRESS_SERVICE_HOURS)
+    add("PARAMETER", "max_complete_journeys_per_cohort", MAX_COMPLETE_JOURNEYS_PER_COHORT)
+    add("PARAMETER", "max_partial_journeys_per_cohort", MAX_PARTIAL_JOURNEYS_PER_COHORT)
+    add("PARAMETER", "no_dispatch_options_per_cohort", MAX_NO_DISPATCH_OPTIONS_PER_COHORT)
+
+    check(
+        "RUN",
+        "active_output_namespace_is_safe",
+        (RUN_MODE_LABEL == "TEST" and "TEST" in str(RUN_OUT_DIR))
+        or (RUN_MODE_LABEL == "PRODUCTION" and "PRODUCTION" in str(RUN_OUT_DIR)),
+        str(RUN_OUT_DIR),
+        f"path contains {RUN_MODE_LABEL}",
+    )
+    groups_complete = processed_group_count == len(selected_group_ids)
+    if groups_complete:
+        add("RUN", "selected_groups_processed", processed_group_count, "PASS", str(len(selected_group_ids)))
+    elif RUN_FULL_PRODUCTION:
+        add(
+            "RUN",
+            "selected_groups_processed",
+            processed_group_count,
+            "WARN",
+            str(len(selected_group_ids)),
+            "Production is resumable but not certified. Rerun with FORCE_RERUN=False.",
+        )
+    else:
+        add(
+            "RUN",
+            "selected_groups_processed",
+            processed_group_count,
+            "FAIL",
+            str(len(selected_group_ids)),
+            "The selected test set should complete in one run.",
+        )
+    check(
+        "COHORT",
+        "release_epochs_exactly_20",
+        all_cohorts["release_time"].nunique() == EXPECTED_RELEASE_EPOCHS,
+        all_cohorts["release_time"].nunique(),
+        str(EXPECTED_RELEASE_EPOCHS),
+    )
+
+    p2p_conventional = movements[
+        movements["route_type"].eq(CONVENTIONAL_ROUTE_TYPE)
+        & movements["origin_node_type"].eq("PUDO")
+        & movements["destination_node_type"].eq("PUDO")
+    ]
+    check("MOVEMENT", "no_direct_conventional_pudo_pudo", p2p_conventional.empty, len(p2p_conventional), "0")
+
+    hub_hub_passenger = movements[
+        movements["passenger_component"]
+        & movements["origin_node_type"].eq("HUB")
+        & movements["destination_node_type"].eq("HUB")
+    ]
+    check("MOVEMENT", "no_passenger_hub_hub", hub_hub_passenger.empty, len(hub_hub_passenger), "0")
+
+    walks = movements.loc[movements["movement_mode"].eq("PASSENGER_WALK")].copy()
+    walk_invalid = walks.loc[
+        walks["distance_m"].gt(NEARBY_WALK_MAX_NETWORK_DISTANCE_M + 1e-9)
+        | walks["duration_min"].gt(NEARBY_WALK_MAX_TIME_MIN + 1e-9)
+        | walks["duration_min"].lt(MIN_NEARBY_WALK_DURATION_MIN - 1e-9)
+    ]
+    check("MOVEMENT", "nearby_walk_thresholds_and_minimum_duration", walk_invalid.empty, len(walk_invalid), "0 invalid connectors")
+    walk_pair_counts = walks.groupby("walk_pair_id").size() if not walks.empty else pd.Series(dtype=int)
+    check(
+        "MOVEMENT",
+        "nearby_walk_pairs_bidirectional",
+        bool((walk_pair_counts == 2).all()) if len(walk_pair_counts) else True,
+        int((walk_pair_counts != 2).sum()) if len(walk_pair_counts) else 0,
+        "0 non-bidirectional pairs",
+    )
+
+    pt_movements = movements.loc[movements["passenger_pt_component"]]
+    invalid_pt_distance = pt_movements.loc[
+        pt_movements["distance_m"].isna() | pt_movements["distance_m"].le(0)
+    ]
+    check("MOVEMENT", "pt_movement_distance_positive", invalid_pt_distance.empty, len(invalid_pt_distance), "0")
+    pt_mode_distance_error = pt_movements.loc[
+        (
+            pt_movements["distance_m"]
+            - pt_movements[["pt_walk_distance_m", "pt_bus_distance_m", "pt_train_distance_m"]].sum(axis=1)
+        ).abs().gt(1e-6)
+    ]
+    check(
+        "MOVEMENT",
+        "pt_total_distance_equals_mode_distance_sum",
+        pt_mode_distance_error.empty,
+        len(pt_mode_distance_error),
+        "0",
+    )
+
+    add(
+        "LIMITATION",
+        "nearby_walk_network_proxy",
+        int(movements["network_distance_proxy_used"].sum()),
+        "WARN" if movements["network_distance_proxy_used"].any() else "INFO",
+        "",
+        "Nearby Hub-PUDO walking connectors use Step 2 road-network distance as a walking-distance proxy.",
+    )
+
+    if not movement_route_audit.empty:
+        mm = movement_route_audit.loc[
+            movement_route_audit["route_type"].eq(MULTIMODAL_ROUTE_TYPE)
+        ]
+        add("MOVEMENT", "step2_multimodal_routes_received", len(mm))
+        add("MOVEMENT", "step2_multimodal_routes_accepted", int(mm["movement_status"].eq("ACCEPTED").sum()))
+        for reason, count in mm.loc[mm["movement_status"].eq("EXCLUDED"), "movement_reason"].value_counts().items():
+            add("MOVEMENT_EXCLUSION", clean_text(reason), int(count))
+
+    journey_count = parquet_scalar(OUT_JOURNEYS, "COUNT(*)")
+    add("OUTPUT", "journey_rows", journey_count)
+    if not OUT_JOURNEYS.is_file():
+        check("OUTPUT", "journey_output_exists", False, False, "True")
+        return pd.DataFrame(records)
+
+    escaped = str(OUT_JOURNEYS).replace("'", "''")
+    cutoff = service_timestamp(TRANSPORT_ARRIVAL_CUTOFF)
+    connection = duckdb.connect(database=":memory:")
+
+    def query_scalar(sql: str) -> Any:
+        return connection.execute(sql).fetchone()[0]
+
+    late_arrivals = query_scalar(
+        f"SELECT COUNT(*) FROM read_parquet('{escaped}') WHERE final_transport_arrival > TIMESTAMP '{cutoff}'"
+    )
+    excessive_passenger_pt = query_scalar(
+        f"SELECT COUNT(*) FROM read_parquet('{escaped}') WHERE passenger_pt_components > {MAX_PASSENGER_PT_COMPONENTS}"
+    )
+    duplicate_ids = query_scalar(
+        f"SELECT COUNT(*) - COUNT(DISTINCT journey_id) FROM read_parquet('{escaped}')"
+    )
+    cohort_coverage = query_scalar(
+        f"SELECT COUNT(DISTINCT cohort_id) FROM read_parquet('{escaped}')"
+    )
+    no_dispatch_coverage = query_scalar(
+        f"SELECT COUNT(DISTINCT cohort_id) FROM read_parquet('{escaped}') WHERE no_dispatch"
+    )
+    no_dispatch_bad_count = query_scalar(
+        f"SELECT COUNT(*) FROM (SELECT cohort_id, SUM(CASE WHEN no_dispatch THEN 1 ELSE 0 END) n FROM read_parquet('{escaped}') GROUP BY cohort_id HAVING n <> 1)"
+    )
+    max_complete = query_scalar(
+        f"SELECT COALESCE(MAX(n), 0) FROM (SELECT cohort_id, SUM(CASE WHEN delivered THEN 1 ELSE 0 END) n FROM read_parquet('{escaped}') GROUP BY cohort_id)"
+    )
+    max_partial = query_scalar(
+        f"SELECT COALESCE(MAX(n), 0) FROM (SELECT cohort_id, SUM(CASE WHEN NOT delivered AND NOT no_dispatch THEN 1 ELSE 0 END) n FROM read_parquet('{escaped}') GROUP BY cohort_id)"
+    )
+    max_total = query_scalar(
+        f"SELECT COALESCE(MAX(n), 0) FROM (SELECT cohort_id, COUNT(*) n FROM read_parquet('{escaped}') GROUP BY cohort_id)"
+    )
+    virtual_fallback_count = query_scalar(
+        f"SELECT COUNT(*) FROM read_parquet('{escaped}') WHERE no_dispatch AND virtual_origin_hold"
+    )
+    delivered_mm_cohorts = query_scalar(
+        f"SELECT COUNT(DISTINCT cohort_id) FROM read_parquet('{escaped}') WHERE delivered AND uses_multimodal"
+    )
+
+    check("TEMPORAL", "no_transport_arrival_after_17", late_arrivals == 0, late_arrivals, "0")
+    check("PASSENGER", "maximum_one_passenger_pt_component", excessive_passenger_pt == 0, excessive_passenger_pt, "0")
+    check("OUTPUT", "journey_ids_unique", duplicate_ids == 0, duplicate_ids, "0 duplicates")
+    check("OUTPUT", "every_run_cohort_has_journey", cohort_coverage == len(run_cohorts), cohort_coverage, str(len(run_cohorts)))
+    check("OUTPUT", "every_run_cohort_has_one_no_dispatch", no_dispatch_coverage == len(run_cohorts) and no_dispatch_bad_count == 0, f"coverage={no_dispatch_coverage}; bad_count={no_dispatch_bad_count}", f"coverage={len(run_cohorts)}; bad_count=0")
+    check("OUTPUT", "no_dispatch_is_virtual_origin_hold", virtual_fallback_count == len(run_cohorts), virtual_fallback_count, str(len(run_cohorts)))
+    check("CANDIDATE", "complete_cap_respected", max_complete <= MAX_COMPLETE_JOURNEYS_PER_COHORT, max_complete, f"<= {MAX_COMPLETE_JOURNEYS_PER_COHORT}")
+    check("CANDIDATE", "partial_cap_respected", max_partial <= MAX_PARTIAL_JOURNEYS_PER_COHORT, max_partial, f"<= {MAX_PARTIAL_JOURNEYS_PER_COHORT}")
+    check("CANDIDATE", "total_cap_respected", max_total <= MAX_COMPLETE_JOURNEYS_PER_COHORT + MAX_PARTIAL_JOURNEYS_PER_COHORT + 1, max_total, f"<= {MAX_COMPLETE_JOURNEYS_PER_COHORT + MAX_PARTIAL_JOURNEYS_PER_COHORT + 1}")
+
+    for scenario_id in SCENARIOS:
+        column = f"eligible_{scenario_id.lower()}"
+        coverage = query_scalar(
+            f"SELECT COUNT(DISTINCT cohort_id) FROM read_parquet('{escaped}') WHERE {column}"
+        )
+        check("SCENARIO", f"{scenario_id.lower()}_has_fallback_for_every_cohort", coverage == len(run_cohorts), coverage, str(len(run_cohorts)))
+
+    status_rows = connection.execute(
+        f"SELECT delivery_status, COUNT(*) AS n FROM read_parquet('{escaped}') GROUP BY delivery_status ORDER BY delivery_status"
+    ).fetchall()
+    for status, count in status_rows:
+        add("JOURNEY_STATUS", clean_text(status), int(count))
+    add("MULTIMODAL", "cohorts_with_complete_multimodal_candidate", delivered_mm_cohorts, "INFO" if delivered_mm_cohorts else "WARN")
+    connection.close()
+
+    if OUT_PT_USE.is_file():
+        pt_escaped = str(OUT_PT_USE).replace("'", "''")
+        connection = duckdb.connect(database=":memory:")
+        wrong_dates = connection.execute(
+            f"SELECT COUNT(*) FROM read_parquet('{pt_escaped}') WHERE CAST(scheduled_departure_time AS DATE) <> DATE '{SERVICE_DATE}' OR CAST(scheduled_arrival_time AS DATE) <> DATE '{SERVICE_DATE}'"
+        ).fetchone()[0]
+        missing_pt_ids = connection.execute(
+            f"SELECT COUNT(*) FROM read_parquet('{pt_escaped}') WHERE pt_resource_id IS NULL OR pt_resource_id = ''"
+        ).fetchone()[0]
+        connection.close()
+        check("PT_RESOURCE", "pt_timestamps_use_authoritative_service_date", wrong_dates == 0, wrong_dates, "0")
+        check("PT_RESOURCE", "pt_resource_ids_present", missing_pt_ids == 0, missing_pt_ids, "0")
+    else:
+        add("PT_RESOURCE", "pt_segment_use_rows", 0, "WARN", "", "No retained journey used passenger PT in this run sample.")
+
+    return pd.DataFrame(records)
+
+
+# ============================================================
+# 14. MAIN
+# ============================================================
+
+
+def s3_reconcile_completed_groups(run_cohorts, selected_group_ids):
+    """Rebuild completion summaries from signed, hash-verified checkpoints."""
+    # A summary CSV may never have been written if an earlier run stopped.
+    # Only committed batches with verified part hashes establish completion.
+    S3_CONTEXT.pop("commits", None)
+    completed, _ = s3_committed_batches()
+    selected = set(selected_group_ids)
+    s3_require(completed <= selected, "Checkpoint contains an unselected group")
+    expected_counts = run_cohorts.groupby("od_company_group_id").size().to_dict()
+    records = []
+    for group_id in sorted(completed):
+        marker = json.loads(group_marker_path(group_id).read_text(encoding="utf-8"))
+        s3_require(marker.get("od_company_group_id") == group_id,
+                   "Checkpoint group identity does not match its marker")
+        s3_require(marker.get("cohort_count") == expected_counts.get(group_id),
+                   "Checkpoint cohort count differs from current inherited demand")
+        s3_require(marker.get("journey_count", 0) >= marker["cohort_count"],
+                   "Checkpoint lacks the required cohort journey coverage")
+        records.append({
+            "od_company_group_id": group_id,
+            "cohort_count": marker["cohort_count"],
+            "journey_count": marker["journey_count"],
+            "missing_endpoint_mapping": marker["missing_endpoint_mapping"],
+            **{"status_" + key: value for key, value in marker.get("delivery_status_counts", {}).items()},
+        })
+    return pd.DataFrame(records) if records else pd.DataFrame(
+        columns=["od_company_group_id", "cohort_count", "journey_count", "missing_endpoint_mapping"])
+
+
+def main() -> None:
+    run_started = time_module.time()
+    banner(f"STEP 3 — PARCEL FEASIBILITY ({RUN_MODE_LABEL})")
+
+    global STEP2M_MANIFEST_PATH
+    STEP2M_MANIFEST_PATH = s3_resolve_route_pool(STEP2_TEST_FOLDER)
+    print(f"[INPUT] Current Step 2M route pool: {STEP2M_MANIFEST_PATH}")
+    tables = load_inputs()
+    policy_report, ranker = s3_ranker_for_current_run(STEP2M_MANIFEST_PATH)
+    S3_CONTEXT.update(journey_search_policy=policy_report, journey_ranker=ranker)
+    nodes = build_node_table(
+        tables["uniformed_nodes"],
+        tables["pudo_clusters"],
+        tables["routes"],
+        tables.get("physical_nodes", pd.DataFrame()),
+        tables.get("pt_access_links", pd.DataFrame()),
+    )
+    node_lookup = nodes.set_index("node_id").to_dict("index")
+
+    endpoint_to_nodes, endpoint_mapping = build_endpoint_mapping(
+        tables.get("endpoint_mapping", pd.DataFrame()),
+        nodes,
+        tables["office_clusters"],
+    )
+    all_cohorts = build_parcel_cohorts(tables["od"])
+    demand_clusters = set(all_cohorts["origin_endpoint_id"]) | set(all_cohorts["destination_endpoint_id"])
+    missing_cluster_mappings = sorted(demand_clusters - set(endpoint_to_nodes))
+    if missing_cluster_mappings:
+        print("CBD demand retained without a physical endpoint mapping; virtual no-dispatch remains available:", missing_cluster_mappings[:20])
+
+    fleet = build_fleet_table(tables["od"])
+    movements, movement_route_audit = build_movement_library(
+        tables["routes"], tables["legs"], nodes
+    )
+    movement_index = MovementIndex(movements)
+    pt_segment_index = prepare_pt_segment_index(tables["pt_segments"])
+
+    passenger_pt_route_ids = set(
+        movements.loc[
+            movements["passenger_pt_component"], "source_route_candidate_id"
+        ].map(clean_text)
+    )
+    missing_pt_segment_routes = sorted(passenger_pt_route_ids - set(pt_segment_index))
+    if missing_pt_segment_routes:
+        raise ValueError(
+            "Passenger PT movements are missing Step 2M elementary PT segments. Examples: "
+            + str(missing_pt_segment_routes[:20])
+        )
+
+    selected_group_ids, selection_audit = select_run_group_ids(
+        all_cohorts, endpoint_to_nodes, movement_index
+    )
+    run_cohorts = all_cohorts.loc[
+        all_cohorts["od_company_group_id"].isin(selected_group_ids)
+    ].copy()
+
+    s3_activate_run(selected_group_ids)
+    if ranker is not None:
+        checkpoint_path = RUN_OUT_DIR / "Step3AttentionPolicy.pt"
+        pending_checkpoint = checkpoint_path.with_suffix(".pt.tmp")
+        if not S3_CONTEXT.get("frozen_policy_restored", False):
+            torch.save({"policy_state_dict": pilot_policy_state_dict(ranker.__self__), "training": policy_report,
+                        "architecture": dict(feature_count=JourneyDecisionEnv.feature_count, embed_dim=MODEL_DIM,
+                                             attention_heads=MODEL_HEADS, dropout=MODEL_DROPOUT)},
+                       pending_checkpoint)
+            pending_checkpoint.replace(checkpoint_path)
+        holdout_ods = set(S3_CONTEXT["manifest"]["rl4co_screening_scope"]["holdout_od_ids"])
+        benchmark_cohorts = run_cohorts.loc[run_cohorts.od_id.astype(str).isin(holdout_ods)]
+        if not (RUN_OUT_DIR / "Step3MatchedRankingBenchmark.csv").is_file():
+            s3_compare_rankings(benchmark_cohorts, endpoint_to_nodes, movement_index, node_lookup, pt_segment_index, ranker)
+    source_zero = tables["zero_connections"].loc[tables["zero_connections"].route_candidate_id.isin(passenger_pt_route_ids)].copy()
+    source_zero["movement_id"] = source_zero.route_candidate_id
+    write_parquet_atomic(source_zero, run_output_path("Step3CMovementZeroTimeConnections.parquet"))
+    write_parquet_atomic(tables["road_coverage"], run_output_path("Step3InputRoadReleaseCoverageAudit.parquet"))
+    write_parquet_atomic(tables["pt_coverage"], run_output_path("Step3InputPTWindowCoverageAudit.parquet"))
+    write_parquet_atomic(run_cohorts, OUT_COHORTS)
+    write_csv_atomic(nodes, OUT_NODE_ELIGIBILITY)
+    write_csv_atomic(endpoint_mapping, OUT_ENDPOINT_MAPPING)
+    write_parquet_atomic(movements, OUT_MOVEMENT_LIBRARY)
+    write_csv_atomic(movement_route_audit, OUT_MOVEMENT_ROUTE_AUDIT)
+    write_csv_atomic(fleet, OUT_FLEET)
+    write_csv_atomic(selection_audit, OUT_GROUP_SELECTION)
+
+    if WRITE_TEST_CSV_COPIES and not RUN_FULL_PRODUCTION:
+        write_csv_atomic(
+            run_cohorts.head(100_000),
+            RUN_OUT_DIR / "Step3AParcelCohorts_TEST_PREVIEW.csv",
+        )
+        write_csv_atomic(
+            movements,
+            RUN_OUT_DIR / "Step3CMovementLibrary_TEST_PREVIEW.csv",
+        )
+
+    group_summaries = process_groups(
+        run_cohorts,
+        selected_group_ids,
+        endpoint_to_nodes,
+        movement_index,
+        node_lookup,
+        pt_segment_index,
+    )
+
+    processed = s3_reconcile_completed_groups(run_cohorts, selected_group_ids)
+    write_csv_atomic(processed, OUT_PROCESSED_GROUPS)
+
+    consolidate_outputs()
+
+    processed_ids = set(processed.get("od_company_group_id", pd.Series(dtype=str)).map(clean_text))
+    processed_group_count = len(processed_ids & set(selected_group_ids))
+    audit = build_audit(
+        all_cohorts,
+        run_cohorts,
+        selected_group_ids,
+        processed_group_count,
+        nodes,
+        movements,
+        endpoint_mapping,
+        movement_route_audit,
+    )
+    audit = pd.concat([audit,s3_extra_audit(nodes,movements,run_cohorts)],ignore_index=True)
+    write_csv_atomic(audit, OUT_AUDIT)
+
+    elapsed_seconds = time_module.time() - run_started
+    failures = audit.loc[audit["status"].eq("FAIL")]
+    all_groups_complete = processed_group_count == len(selected_group_ids)
+    production_universe_complete = (
+        RUN_FULL_PRODUCTION
+        and len(selected_group_ids) == all_cohorts["od_company_group_id"].nunique()
+        and all_groups_complete
+    )
+    full_production_certified = production_universe_complete and failures.empty
+
+    run_signature = S3_CONTEXT["run_signature"]
+
+    certification_payload: dict[str, Any] | None = None
+    if full_production_certified:
+        certification_payload = {
+            "step": "3",
+        "logic_version": STEP3_LOGIC_VERSION,
+        "cbd_scope_signature": S3_CONTEXT["manifest"]["cbd_scope_signature"],
+        "step2m_run_signature": S3_CONTEXT["manifest"]["step2m_run_signature"],
+        "road_release_schema": "ROAD_OD_OPERATING_PERIOD_V1",
+        "aggregate_capacity_feasibility_certified": False,
+        "global_transport_infeasibility_proven": False,
+            "certified": True,
+            "status": "COMPLETE_FULL_PRODUCTION_CERTIFIED",
+            "run_signature": run_signature,
+            "service_date": SERVICE_DATE,
+            "certified_at": datetime.now().isoformat(timespec="seconds"),
+            "od_company_groups": len(selected_group_ids),
+            "parcel_cohorts": len(run_cohorts),
+            "journey_output": str(OUT_JOURNEYS),
+            "manifest": str(OUT_MANIFEST),
+            "audit": str(OUT_AUDIT),
+        }
+    elif RUN_FULL_PRODUCTION:
+        OUT_FULL_PRODUCTION_CERTIFICATION.unlink(missing_ok=True)
+
+    if full_production_certified:
+        status = "COMPLETE_FULL_PRODUCTION_CERTIFIED"
+    elif RUN_FULL_PRODUCTION and not all_groups_complete:
+        status = "PARTIAL_PRODUCTION_RESUMABLE"
+    elif failures.empty:
+        status = "COMPLETE_TEST_MODE"
+    else:
+        status = "COMPLETED_WITH_AUDIT_FAILURES"
+
+    query_records = S3_CONTEXT.get("operating_road_query_audit", [])
+    query_path = run_output_path("Step3RoadOperatingPeriodQueryAudit.parquet")
+    if query_records:
+        new_queries = pd.DataFrame(query_records)
+        if query_path.is_file():
+            new_queries = pd.concat([pd.read_parquet(query_path),new_queries],ignore_index=True)
+        write_parquet_atomic(new_queries.drop_duplicates(["movement_id","departure_time"],keep="last"),query_path)
+    manifest = {
+        "step": "3",
+        "logic_version": STEP3_LOGIC_VERSION,
+        "cbd_scope_signature": S3_CONTEXT["manifest"]["cbd_scope_signature"],
+        "step2m_run_signature": S3_CONTEXT["manifest"]["step2m_run_signature"],
+        "road_release_schema": "ROAD_OD_OPERATING_PERIOD_V1",
+        "aggregate_capacity_feasibility_certified": False,
+        "global_transport_infeasibility_proven": False,
+        "status": status,
+        "run_signature": run_signature,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "runtime_seconds": elapsed_seconds,
+        "run_mode": RUN_MODE_LABEL,
+        "run_full_production": RUN_FULL_PRODUCTION,
+        "full_production_certified": full_production_certified,
+        "force_rerun": FORCE_RERUN,
+        "service_date": SERVICE_DATE,
+        "release_epochs": [str(value) for value in build_release_epochs()],
+        "transport_arrival_cutoff": TRANSPORT_ARRIVAL_CUTOFF,
+        "express_service_hours": EXPRESS_SERVICE_HOURS,
+        "universe_od_company_groups": all_cohorts["od_company_group_id"].nunique(),
+        "selected_od_company_groups": len(selected_group_ids),
+        "processed_od_company_groups": processed_group_count,
+        "universe_parcel_cohorts": len(all_cohorts),
+        "run_parcel_cohorts": len(run_cohorts),
+        "input_contract": S3_CONTEXT["input_contract"],
+        "road_release_times": ["08:00:00","14:00:00"],
+        "road_operating_periods": {key:{"start_hour":value[0],"arrival_end_hour_exclusive":value[1]} for key,value in OP_ROAD_PERIODS.items()},
+        "road_actual_dispatch_revalidation_required": True,
+        "road_operating_period_query_audit": str(query_path),
+        "candidate_search_exhaustive": False,
+        "search_counts": s3_search_summary(),
+        "journey_search_policy": S3_CONTEXT["journey_search_policy"],
+        "parameters": {
+            "pudo_handling_min": PUDO_HANDLING_MIN,
+            "hub_handling_min": HUB_HANDLING_MIN,
+            "nearby_walk_max_network_distance_m": NEARBY_WALK_MAX_NETWORK_DISTANCE_M,
+            "nearby_walk_max_time_min": NEARBY_WALK_MAX_TIME_MIN,
+            "minimum_walk_duration_min": MIN_NEARBY_WALK_DURATION_MIN,
+            "van_capacity": VAN_CAPACITY,
+            "truck_capacity": TRUCK_CAPACITY,
+            "bus_segment_capacity": BUS_SEGMENT_CAPACITY,
+            "train_segment_capacity": TRAIN_SEGMENT_CAPACITY,
+            "conventional_dispatch_interval_min": CONVENTIONAL_DISPATCH_INTERVAL_MIN,
+            "max_movements_per_journey": MAX_MOVEMENTS_PER_JOURNEY,
+            "max_complete_journeys_per_cohort": MAX_COMPLETE_JOURNEYS_PER_COHORT,
+            "max_partial_journeys_per_cohort": MAX_PARTIAL_JOURNEYS_PER_COHORT,
+            "no_dispatch_options_per_cohort": MAX_NO_DISPATCH_OPTIONS_PER_COHORT,
+            "max_passenger_pt_components": MAX_PASSENGER_PT_COMPONENTS,
+        },
+        "scenarios": SCENARIOS,
+        "outputs": {
+            "run_folder": str(RUN_OUT_DIR),
+            "cohorts": str(OUT_COHORTS),
+            "node_eligibility": str(OUT_NODE_ELIGIBILITY),
+            "cluster_facility_mapping": str(OUT_ENDPOINT_MAPPING),
+            "movement_library": str(OUT_MOVEMENT_LIBRARY),
+            "movement_route_audit": str(OUT_MOVEMENT_ROUTE_AUDIT),
+            "movement_zero_time_connections": str(run_output_path("Step3CMovementZeroTimeConnections.parquet")),
+            "input_road_release_coverage": str(run_output_path("Step3InputRoadReleaseCoverageAudit.parquet")),
+            "input_pt_window_coverage": str(run_output_path("Step3InputPTWindowCoverageAudit.parquet")),
+            "fleet": str(OUT_FLEET),
+            "run_group_selection": str(OUT_GROUP_SELECTION),
+            "journeys": str(OUT_JOURNEYS),
+            "journey_movements": str(OUT_JOURNEY_MOVEMENTS),
+            "node_occupancy": str(OUT_NODE_OCCUPANCY),
+            "pt_segment_use": str(OUT_PT_USE),
+            "vehicle_use": str(OUT_VEHICLE_USE),
+            "audit": str(OUT_AUDIT),
+            "production_certificate": str(OUT_FULL_PRODUCTION_CERTIFICATION),
+        },
+        "implementation_notes": [
+            "Nearby passenger Hub-PUDO walking uses Step 2 road-network distance as a proxy.",
+            "The single no-dispatch fallback remains at the abstract origin demand cluster and consumes no logistics-facility capacity.",
+            "Time-only GTFS values are deterministically attached to the authoritative service date.",
+        ],
+    }
+    allocation_keys = ("cohorts", "journeys", "journey_movements", "node_occupancy",
+                       "pt_segment_use", "vehicle_use", "audit")
+    manifest["allocation_output_sha256"] = {
+        key: s3_file_hash(manifest["outputs"][key]) for key in allocation_keys
+        if Path(manifest["outputs"][key]).is_file()
+    }
+    write_json_atomic(manifest, OUT_MANIFEST)
+    # Publish the root-level certificate last, after the manifest and audit are
+    # safely present. This prevents Step 4 from seeing a premature certificate.
+    if certification_payload is not None:
+        write_json_atomic(certification_payload, OUT_FULL_PRODUCTION_CERTIFICATION)
+
+    banner("STEP 3 RESULTS")
+    print(f"Run mode:                    {RUN_MODE_LABEL}")
+    print(f"Universe cohort rows:        {len(all_cohorts):,}")
+    print(f"Run cohort rows:             {len(run_cohorts):,}")
+    print(f"Selected groups:             {len(selected_group_ids):,}")
+    print(f"Processed groups:            {processed_group_count:,}")
+    print(f"Movement-library rows:       {len(movements):,}")
+    print(f"Journey rows:                {parquet_scalar(OUT_JOURNEYS, 'COUNT(*)'):,}")
+    print(f"Journey-movement rows:       {parquet_scalar(OUT_JOURNEY_MOVEMENTS, 'COUNT(*)'):,}")
+    print(f"Node-occupancy rows:         {parquet_scalar(OUT_NODE_OCCUPANCY, 'COUNT(*)'):,}")
+    print(f"PT-segment-use rows:         {parquet_scalar(OUT_PT_USE, 'COUNT(*)'):,}")
+    print(f"Vehicle-use rows:            {parquet_scalar(OUT_VEHICLE_USE, 'COUNT(*)'):,}")
+    print(f"Audit failures:              {len(failures):,}")
+    print(f"Full production certified:   {full_production_certified}")
+    print(f"Runtime:                     {elapsed_seconds / 60.0:,.2f} min")
+    print(f"\\nOutput folder:\\n  {RUN_OUT_DIR}")
+
+    if len(failures):
+        print("\\nFAILED AUDIT CHECKS:")
+        print(failures[["section", "metric", "value", "expected"]].to_string(index=False))
+        # In an intentionally partial production run, only the completion audit
+        # may fail. Keep it resumable rather than treating that as corruption.
+        non_completion_failures = failures.loc[
+            ~failures["metric"].eq("selected_groups_processed")
+        ]
+        if STRICT_AUDIT and len(non_completion_failures):
+            raise RuntimeError(
+                f"Step 3 completed with {len(non_completion_failures):,} substantive failed audit checks. Inspect {OUT_AUDIT}."
+            )
+
+    if not RUN_FULL_PRODUCTION:
+        print(
+            "\\nTEST MODE COMPLETE. Outputs are isolated under TEST and cannot be mistaken for production. "
+            "Inspect the audit and targeted multimodal coverage before setting RUN_FULL_PRODUCTION=True."
+        )
+    elif not full_production_certified:
+        print(
+            "\\nPRODUCTION IS NOT CERTIFIED. Resume with FORCE_RERUN=False. Step 4 must not run until "
+            f"{OUT_FULL_PRODUCTION_CERTIFICATION} exists and says certified=true."
+        )
+
+
+
+
+
+
+import hashlib
+
+def rp_hash(path):
+    h=hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda:stream.read(4*1024*1024),b""):h.update(block)
+    return h.hexdigest()
+
+def rp_active(base, folder):
+    directory = Path(base) / folder
+    pointer=directory/"TrainGeometryActiveRun.json"
+    if not pointer.is_file():raise RuntimeError("Run the 2I-R train-distance enrichment cell first.")
+    value=json.loads(pointer.read_text(encoding="utf-8"))
+    attempt=json.loads((directory/"TrainGeometryRequestedRun.json").read_text(encoding="utf-8"))
+    if attempt.get("status")!="READY" or attempt.get("identity")!=value.get("identity"):
+        raise RuntimeError("The requested train-geometry revision is incomplete. Finish 2I-R before downstream steps.")
+    complete=Path(value["run_directory"])/"Step2IRailGeometryComplete.json"
+    data=json.loads(complete.read_text(encoding="utf-8"))
+    if data.get("status")!="COMPLETE" or data.get("identity")!=value["identity"]:raise RuntimeError("Invalid 2I-R completion identity")
+    rerank_identity=data.get('contract',{}).get('candidate_universe',{}).get('cached_rerank_identity')
+    if rerank_identity:
+        latest=json.loads((directory/'TrainGeometryRerankRequested.json').read_text(encoding='utf-8'))
+        reranked=json.loads((directory/'TrainGeometryRerankActive.json').read_text(encoding='utf-8'))
+        if latest.get('status')!='READY' or latest.get('identity')!=rerank_identity or reranked.get('identity')!=rerank_identity:
+            raise RuntimeError('The cached-pool train ranking changed or is incomplete; finish 2G-R through 2I-R before downstream reuse.')
+    for name,item in data["files"].items():
+        path=Path(item["path"])
+        if not path.is_file() or rp_hash(path)!=item["sha256"]:raise RuntimeError("Changed train-distance input: "+name)
+    for name,item in data['contract']['source_files'].items():
+        path=Path(item['path'])
+        if not path.is_file() or rp_hash(path)!=item['sha256']:
+            next_step='2G-R through 2I-R' if rerank_identity else '2I-R'
+            raise RuntimeError('Train-geometry source changed; rerun '+next_step+': '+name)
+    manifest=pd.read_pickle(data['files']['manifest']['path'])
+    for feed,digest in data['contract']['feeds'].items():
+        path=Path(manifest['harmonised_gtfs_files'][feed])
+        if not path.is_file() or rp_hash(path)!=digest:raise RuntimeError('GTFS source changed; rerun 2I-R: '+feed)
+    override=data['contract'].get('override_source')
+    if override and (not Path(override).is_file() or rp_hash(override)!=data['contract']['override_sha256']):
+        raise RuntimeError('Authoritative rail alignment source changed; rerun 2I-R.')
+    return value
+
+def rp_reuse_stage(directory, identity):
+    marker=Path(directory)/"TrainGeometryStageComplete.json"
+    if not marker.is_file():return False
+    try:
+        value=json.loads(marker.read_text(encoding="utf-8"))
+        if value.get("identity")!=identity or value.get("status")!="COMPLETE":return False
+        for name,digest in value["files"].items():
+            path=Path(directory)/name
+            if Path(name).name!=name or not path.is_file() or rp_hash(path)!=digest:return False
+        for item in value.get('external_files',{}).values():
+            path=Path(item['path'])
+            if not path.is_file() or rp_hash(path)!=item['sha256']:return False
+        return True
+    except (ValueError,KeyError,OSError):return False
+
+
+def s3_resolve_route_pool(folder, *, historical=False):
+    if historical and STEP3_TRAIN_ROUTE_POOL_OVERRIDE is not None:
+        return Path(STEP3_TRAIN_ROUTE_POOL_OVERRIDE)
+    directory = BASE_DIR / folder
+    if historical and not (directory / "TrainGeometryActiveRun.json").is_file():
+        return directory / "Step2MFinalRouteGeneration" / "Step2MFinalRouteGeneration.pkl"
+    active = rp_active(BASE_DIR, folder)
+    pointer = Path(active["run_directory"]) / "Step2MActive.json"
+    require_file(pointer, "Verified rail-geometry Step 2M active pointer")
+    value = json.loads(pointer.read_text(encoding="utf-8"))
+    directory = Path(value["run_directory"])
+    s3_require(rp_reuse_stage(directory, value["identity"]),
+               "Active train-geometry 2M outputs changed or are incomplete")
+    return directory / "Step2MFinalRouteGeneration.pkl"
+
+
+def s3_train_from_history(active_manifest):
+    if not STEP3_USE_RL4CO:
+        return {"method": "ORIGINAL_ORDER", "training_cohorts": 0}, None
+    active = pd.read_pickle(active_manifest)
+    pilot_ods = set(active["rl4co_screening_scope"]["holdout_od_ids"])
+    source = s3_resolve_route_pool("4. Output Data", historical=True)
+    tables = s3_load_cbd(source, historical=True)
+    s3_require(active["cbd_scope_signature"] == S3_CONTEXT["manifest"]["cbd_scope_signature"],
+               "Historical training pool and current 2M have different CBD scopes")
+    nodes = build_node_table(tables["uniformed_nodes"], tables["pudo_clusters"], tables["routes"],
+                             tables["physical_nodes"], tables["pt_access_links"])
+    endpoint_to_nodes, _ = build_endpoint_mapping(tables["endpoint_mapping"], nodes, tables["office_clusters"])
+    movements, _ = build_movement_library(tables["routes"], tables["legs"], nodes)
+    cohorts = build_parcel_cohorts(tables["od"])
+    validation_ods = set(active["rl4co_screening_scope"]["validation_od_ids"])
+    report = s3_prepare_journey_ranker(cohorts, pilot_ods, validation_ods,
+                                       endpoint_to_nodes, MovementIndex(movements),
+                                       nodes.set_index("node_id").to_dict("index"))
+    report.update(training_route_pool=str(source), training_pool_sha256=S3_CONTEXT["input_contract"]["manifest_sha256"])
+    return report, S3_CONTEXT.get("journey_ranker")
+
+
+if __name__ == "__main__":
+    main()
+''')

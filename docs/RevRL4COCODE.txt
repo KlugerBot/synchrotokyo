@@ -57703,6 +57703,18 @@ MULTIMODAL_STATION_PUDO_CAPACITY = 240.0
 MULTIMODAL_NONSTATION_PUDO_CAPACITY = 96.0
 HUB_CAPACITY = 477_105.0
 
+# PUDO DESTINATION SHARE (planned soft target; NOT yet applied in this code).
+# Source: Eltex, "Tsuushin hanbai / shouhisha chousa 2023" (通信販売・消費者調査2023),
+#   published 2023-12-21:
+#   https://dc.eltex.co.jp/tsuhan-ec-system-guide/research/20231221
+#   Online survey of 600 respondents nationwide, 2-5 December 2023.
+#   11.8% of respondents use parcel lockers such as PUDO (multiple answers allowed).
+#   This is a share of users, not a measured share of parcels.
+# Planned use: a soft target of about 10% of daily parcels on ODs ending at HH_n
+#   (about 100,194 of 1,001,935 parcels/day). If PUDO capacity cannot absorb it,
+#   PUDOs used at full capacity is acceptable and the remainder stays unmet.
+# This is separate from multimodal_target_share in SCENARIOS (10/15/20% PT share).
+
 # Fleet sizing: one-third of daily demand is the sizing basis only.
 FLEET_SIZING_SHARE = 1.0 / 3.0
 FLEET_VAN_SHARE = 2.0 / 3.0
