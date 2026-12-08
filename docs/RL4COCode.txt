@@ -57699,6 +57699,7 @@ TRUCK_CAPACITY = 5_105.0
 BUS_SEGMENT_CAPACITY = 10.0
 TRAIN_SEGMENT_CAPACITY = 200.0
 
+CONVENTIONAL_PUDO_CAPACITY = 12.0
 MULTIMODAL_STATION_PUDO_CAPACITY = 240.0
 MULTIMODAL_NONSTATION_PUDO_CAPACITY = 96.0
 HUB_CAPACITY = 477_105.0
@@ -58331,10 +58332,8 @@ def s3_nodes(physical, pudo_metadata, routes):
     nodes["pt_accessible"] = nodes.get("pt_accessible", pd.Series(False,index=nodes.index)).map(parse_bool) | nodes.node_id.isin(used)
     nodes["train_accessible"] = pd.to_numeric(nodes.get("train_access_link_count",pd.Series(0,index=nodes.index)),errors="coerce").fillna(0).gt(0) | nodes.is_station_pudo
     nodes["is_multimodal_nonstation_pudo"] = nodes.node_type.eq("PUDO") & nodes.pt_accessible & ~nodes.is_station_pudo
-    # PUDO capacity has two sizes only: station = 240, non-station = 96 (with or without PT access).
-    nodes["simultaneous_capacity"] = np.select([nodes.node_type.eq("HUB"), nodes.node_type.eq("PUDO") & nodes.is_station_pudo, nodes.node_type.eq("PUDO") & ~nodes.is_station_pudo],
-                                               [HUB_CAPACITY, MULTIMODAL_STATION_PUDO_CAPACITY, MULTIMODAL_NONSTATION_PUDO_CAPACITY], default=np.nan)
-    s3_require(nodes.simultaneous_capacity.notna().all(), "Node without a HUB/PUDO capacity class")
+    nodes["simultaneous_capacity"] = np.select([nodes.node_type.eq("HUB"), nodes.is_station_pudo, nodes.is_multimodal_nonstation_pudo],
+                                               [HUB_CAPACITY, MULTIMODAL_STATION_PUDO_CAPACITY, MULTIMODAL_NONSTATION_PUDO_CAPACITY], default=CONVENTIONAL_PUDO_CAPACITY)
     nodes["handling_min"] = nodes.node_type.map({"PUDO":PUDO_HANDLING_MIN,"HUB":HUB_HANDLING_MIN})
     return nodes.reset_index(drop=True)
 
@@ -58457,7 +58456,7 @@ def s3_policy_signature(selected_groups):
     names = ["SERVICE_DATE","RELEASE_START","RELEASE_END_EXCLUSIVE","RELEASE_INTERVAL_MIN","EXPECTED_RELEASE_EPOCHS","TRANSPORT_ARRIVAL_CUTOFF",
              "EXPRESS_SERVICE_HOURS","PUDO_HANDLING_MIN","HUB_HANDLING_MIN","FINAL_PUDO_COLLECTION_MIN","NEARBY_WALK_MAX_NETWORK_DISTANCE_M",
              "NEARBY_WALK_MAX_TIME_MIN","PASSENGER_WALK_SPEED_KMH","MIN_NEARBY_WALK_DURATION_MIN","VAN_CAPACITY","TRUCK_CAPACITY",
-             "BUS_SEGMENT_CAPACITY","TRAIN_SEGMENT_CAPACITY","MULTIMODAL_STATION_PUDO_CAPACITY",
+             "BUS_SEGMENT_CAPACITY","TRAIN_SEGMENT_CAPACITY","CONVENTIONAL_PUDO_CAPACITY","MULTIMODAL_STATION_PUDO_CAPACITY",
              "MULTIMODAL_NONSTATION_PUDO_CAPACITY","HUB_CAPACITY","FLEET_SIZING_SHARE","FLEET_VAN_SHARE","FLEET_TRUCK_SHARE",
              "CONVENTIONAL_DISPATCH_INTERVAL_MIN","MAX_MOVEMENTS_PER_JOURNEY","MAX_COMPLETE_JOURNEYS_PER_COHORT","MAX_PARTIAL_JOURNEYS_PER_COHORT",
              "MAX_NO_DISPATCH_OPTIONS_PER_COHORT","MAX_EARLIEST_FIXED_OPTIONS_PER_DESTINATION","MAX_FLEXIBLE_EXPANSIONS_PER_STATE","BEAM_WIDTH_PER_DEPTH","MAX_PASSENGER_PT_COMPONENTS"]
