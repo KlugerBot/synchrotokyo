@@ -58462,6 +58462,18 @@ def op_s3_road_api():
         source = source.replace(cache_line, "    cache = RoadCache(_STEP3_ROAD_CACHE)")
         exec(compile(source, str(path), "exec"), module.__dict__)
         module.STEP2DA_PROJECT_ROOT_OVERRIDE = BASE_DIR
+        module.ROAD_IO_TIMEOUT_SECONDS = 600  # Slow Drive writes: allow 10 min per I/O call (was 120 s).
+        _road_io_once = module.road_io_request  # Original bounded Drive helper.
+        def _road_io_retry(request, cancellable=True):
+            # Cache writes are hash-named and atomic, so retrying a timed-out call is safe.
+            for wait in (10, 30, 60, None):
+                try:
+                    return _road_io_once(request, cancellable)
+                except module.RoadCacheIOError as error:
+                    if wait is None: raise
+                    print(f"[DRIVE RETRY] {request['action']} failed ({str(error)[:80]}); retry in {wait}s", flush=True)
+                    time_module.sleep(wait)
+        module.road_io_request = _road_io_retry  # publish/stage/save_json look this up at call time.
         S3_CONTEXT["operating_road_api"] = module.get_road_route_at_departure
     return S3_CONTEXT["operating_road_api"]
 
