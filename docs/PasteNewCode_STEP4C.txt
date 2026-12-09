@@ -1,4 +1,4 @@
-# STEP 4C - full cell copied from docs/RevRL4COCODE.txt, lines 65919-66411.
+# STEP 4C - full cell copied from docs/RevRL4COCODE.txt, lines 65919-66474.
 # Replace the whole 'STEP 4C' cell in Colab with this code.
 
 # Step4C. Resume this stage from verified Drive inputs.
@@ -204,6 +204,7 @@ class AllocationEnv4(RL4COEnvBase):
                                    "done": torch.tensor(False)}, batch_size=[])
             self.offset += COHORT_WINDOW4
             self.used.clear()
+        self.repair_same_day()  # P3: close the gap to the exact same-day count L.
         self.x[fallback4] = np.maximum(self.demand_left, 0).astype(np.int64)
         return TensorDict({"done": torch.tensor(True)}, batch_size=[])
 
@@ -229,6 +230,68 @@ class AllocationEnv4(RL4COEnvBase):
 
     def _get_reward(self, td, actions=None):
         return torch.tensor(reward4(self.case, self.x))
+
+    def apply4(self, j, q):
+        # Add q parcels to journey j (q < 0 removes them) and update every running total.
+        self.x[j] += q
+        self.demand_left[cohort_idx4[j]] -= q
+        rr, rc = r_by_j4[j]
+        self.resource_left[rr] -= q * rc
+        vk, vc = v_by_j4[j]
+        self.road_load[vk] += q * vc
+        self.pt_done += q * pt_credit4[j]
+        self.same_done += q * same4[j]
+
+    def repair_room4(self, j, k):
+        # Largest q that can move from source j (-1 = unallocated demand) to same-day journey k
+        # without breaking any shared capacity. Resources used by both only count the net change.
+        delta = {}
+        rr, rc = r_by_j4[k]
+        for r, v in zip(rr, rc):
+            delta[r] = delta.get(r, 0.0) + v
+        if j != -1:
+            rr, rc = r_by_j4[j]
+            for r, v in zip(rr, rc):
+                delta[r] = delta.get(r, 0.0) - v
+        room = self.case.upper[k] - self.x[k]
+        for r, v in delta.items():
+            if v > EPS4:
+                room = min(room, self.resource_left[r] / v)
+        return int(np.floor(room + EPS4))
+
+    def repair_same_day(self):
+        # P3: feasibility repair toward the exact same-day count L (case.service).
+        # Construction never overshoots L (every same-day choice is capped by L - same_done),
+        # but it can stop short. Move parcels of the same cohort from unallocated demand or
+        # non-same-day journeys onto its same-day journeys with spare capacity, keeping the PT
+        # minimum. It runs inside the environment, so greedy and RL4CO get the identical repair.
+        if getattr(self, "repaired", False) or not np.isfinite(self.case.service):
+            return
+        self.repaired = True
+        progress = True
+        while progress and self.case.service - self.same_done >= 1 - EPS4:
+            progress = False
+            for c in self.order:
+                targets = [k for k in journeys_by_c4[c] if same4[k] and not no4[k]]
+                if not targets:
+                    continue
+                sources = [-1] + [j for j in journeys_by_c4[c] if self.x[j] > 0 and not same4[j]]
+                for j in sources:
+                    for k in targets:
+                        gap = int(np.floor(self.case.service - self.same_done + EPS4))
+                        have = int(np.floor(self.demand_left[c] + EPS4)) if j == -1 else int(self.x[j])
+                        if gap <= 0 or have <= 0:
+                            break
+                        q = min(have, gap, self.repair_room4(j, k))
+                        if j != -1 and pt_credit4[j] and not pt_credit4[k]:
+                            # Never drop below the PT minimum to gain same-day parcels.
+                            q = min(q, int(np.floor(self.pt_done - self.case.pt_min + EPS4)))
+                        if q <= 0:
+                            continue
+                        if j != -1:
+                            self.apply4(j, -q)
+                        self.apply4(k, q)
+                        progress = True
 
 def vehicle_count_local4(load, keys):
     return np.ceil(np.maximum(load - EPS4, 0) / dispatch_capacity4[keys])
@@ -373,7 +436,7 @@ def training_cases4():
 
 def allocation_training_identity4():
     parameters = {
-        "version": "allocation-training-v1", "configuration": digest4(output4 / "run_configuration.json"),
+        "version": "allocation-training-v2-p3-repair", "configuration": digest4(output4 / "run_configuration.json"),
         "pool_outputs": pool4["output_sha256"], "passenger_chains": PT_UNIVERSE_CHAINS,
         "model": [MODEL_DIM, MODEL_HEADS, MODEL_DROPOUT, MODEL_LR, POMO_STARTS],
     }
