@@ -972,7 +972,8 @@ def s3_load_cbd(manifest_path, *, historical=False):
     s3_require(set(od.origin_node_id) | set(od.destination_node_id) <= endpoints, "Unknown retained demand endpoint")
     for item in data["demand_source"]["files"]:
         path = Path(item["path"]); require_file(path, "Recorded source demand/cluster input")
-        s3_require(s3_file_hash(path) == item["sha256"], "Source demand/cluster centres changed after CBD filtering")
+        # History is used only to train the journey ranker; its old OD file was replaced by the new CBD OD.
+        if not historical: s3_require(s3_file_hash(path) == item["sha256"], "Source demand/cluster centres changed after CBD filtering")
     for spec in ACTIVE_CARRIERS.values():
         demand = pd.to_numeric(od[spec["demand_column"]], errors="coerce")
         s3_require(np.isfinite(demand).all() and demand.ge(0).all(), "Invalid carrier demand")
@@ -4247,7 +4248,9 @@ def s3_train_from_history(active_manifest):
     pilot_ods = set(active["rl4co_screening_scope"]["holdout_od_ids"])
     source = s3_resolve_route_pool("4. Output Data", historical=True)
     tables = s3_load_cbd(source, historical=True)
-    s3_require(active["cbd_scope_signature"] == S3_CONTEXT["manifest"]["cbd_scope_signature"],
+    # Same rule as Step 2B.0: history may differ only in demand_source_signature.
+    _strip = lambda scope: {k: v for k, v in dict(scope).items() if k != "demand_source_signature"}
+    s3_require(_strip(active["cbd_study_scope"]) == _strip(S3_CONTEXT["manifest"]["cbd_study_scope"]),
                "Historical training pool and current 2M have different CBD scopes")
     nodes = build_node_table(tables["uniformed_nodes"], tables["pudo_clusters"], tables["routes"],
                              tables["physical_nodes"], tables["pt_access_links"])
