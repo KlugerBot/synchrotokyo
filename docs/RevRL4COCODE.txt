@@ -65378,7 +65378,9 @@ def load_bus_boardings4():
     stops["trip_id"] = stops.trip_id.map(raw4)
     stops["stop_id"] = stops.stop_id.map(raw4)
     stops["_seq"] = pd.to_numeric(stops.stop_sequence, errors="raise")
-    valid = stops.sort_values("_seq").loc[lambda f: ~f.duplicated("trip_id", keep="last")]
+    # P2 fix: keep every stop EXCEPT the trip's final stop (no one boards at the terminus).
+    # The old "~duplicated" kept ONLY the terminus, so bus boardings landed where nobody boards.
+    valid = stops.sort_values("_seq").loc[lambda f: f.duplicated("trip_id", keep="last")]
     valid = valid.loc[valid.pickup_type.ne("1")] if "pickup_type" in valid else valid
     valid = valid.merge(trips[["trip_id","route_id"]], on="trip_id", validate="many_to_one")
     valid["_bucket"] = (pd.to_timedelta(valid.departure_time, errors="coerce").dt.total_seconds() // 1800)
