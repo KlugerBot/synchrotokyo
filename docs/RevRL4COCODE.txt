@@ -61665,7 +61665,9 @@ def s3_train_from_history(active_manifest):
         return {"method": "ORIGINAL_ORDER", "training_cohorts": 0}, None
     active = pd.read_pickle(active_manifest)
     pilot_ods = set(active["rl4co_screening_scope"]["holdout_od_ids"])
-    source = s3_resolve_route_pool("4. Output Data", historical=True)
+    # Train on the current certified 2M pool. The old "4. Output Data" pool is from the old OD and its
+    # road graph no longer matches its 2D-A matrix. Holdout/validation ODs stay out of training.
+    source = Path(STEP3_TRAIN_ROUTE_POOL_OVERRIDE) if STEP3_TRAIN_ROUTE_POOL_OVERRIDE is not None else Path(active_manifest)
     tables = s3_load_cbd(source, historical=True)
     # Same rule as Step 2B.0: history may differ only in demand_source_signature.
     _strip = lambda scope: {k: v for k, v in dict(scope).items() if k != "demand_source_signature"}
