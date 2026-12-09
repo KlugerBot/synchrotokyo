@@ -58672,6 +58672,29 @@ def s3_archive_known_legacy_run(saved):
     return None
 
 
+def s3_archive_old_input_run(saved):
+    # A pool built from a different Step 2M run (the old OD) can never resume.
+    # Move it aside (rename, nothing deleted) so this pool is built fresh.
+    if saved is None:
+        return saved
+    old_sig = saved['policy'].get('inputs', {}).get('step2m_run_signature')
+    new_sig = S3_CONTEXT['input_contract'].get('step2m_run_signature')
+    if old_sig == new_sig:
+        return saved  # Same inputs: keep the normal resume/mismatch checks.
+    root = Path(OUT_ROOT_DIR).resolve()
+    source = Path(RUN_OUT_DIR)
+    archive = root / 'OldODRuns' / str(old_sig) / RUN_MODE_LABEL
+    if source.is_symlink() or not source.resolve().is_relative_to(root):
+        raise RuntimeError('Unexpected Step 3 folder location; no files were moved.')
+    if archive.exists():
+        raise RuntimeError(f'Old-OD archive already exists: {archive}. No files were moved.')
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    source.rename(archive)  # Same Drive folder tree: a rename, not a copy or delete.
+    print(f'[OLD OD POOL ARCHIVED] {archive}', flush=True)
+    print(f'[NEW POOL] Building fresh in {source}', flush=True)
+    return None
+
+
 def s3_restore_frozen_ranker(saved):
     if saved is None or not STEP3_USE_RL4CO:
         return None
@@ -58729,6 +58752,7 @@ def s3_restore_frozen_ranker(saved):
 def s3_ranker_for_current_run(active_manifest):
     saved = s3_saved_contract()
     saved = s3_archive_known_legacy_run(saved)
+    saved = s3_archive_old_input_run(saved)  # Old-OD pool: move aside, build fresh.
     restored = s3_restore_frozen_ranker(saved)
     if restored is not None:
         return restored
