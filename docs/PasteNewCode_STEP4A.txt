@@ -1,4 +1,4 @@
-# STEP 4 (4A) - full cell copied from docs/RevRL4COCODE.txt, lines 64936-65512.
+# STEP 4A - full cell copied from docs/RevRL4COCODE.txt, lines 64936-65534.
 # Replace the whole '6. STEP 4' cell in Colab with this code.
 
 # Step 4A. Initialize and verify all four pools, then estimate passenger supply.
@@ -382,6 +382,7 @@ def raw4(value):
 
 station_for4 = {}
 bus_window_boardings4, bus_stop_boardings4, bus_source4 = {}, {}, "missing"
+bus_window_alightings4, bus_stop_alightings4 = {}, {}  # P2: bus arrivals for the 4B arrival cap.
 bus_eligible_trips4 = set()
 # FY2024 Toei Bureau of Transportation, average daily boardings by route, column 乗車人員.
 # https://www.kotsu.metro.tokyo.jp/about/information/closing/pdf/r06_closing05.pdf
@@ -397,6 +398,7 @@ def gtfs_table4(bundle, name):
 
 def load_bus_boardings4():
     global bus_window_boardings4, bus_stop_boardings4, bus_source4, bus_eligible_trips4
+    global bus_window_alightings4, bus_stop_alightings4
     # Stop observations take precedence. Route totals use the whole scheduled route.
     routes_csv = locate4("BusToeiDailyRouteBoardings.csv", "BusToei", optional=True)
     archive = PROJECT4 / STEP2_TEST_FOLDER / "Step2BGTFS" / "BusToei.zip"
@@ -410,6 +412,7 @@ def load_bus_boardings4():
             survey_inputs4[str(BUS_COUNTS4)] = digest4(BUS_COUNTS4)
             bus_source4 = "stop_observations_uniform_time"
             bus_eligible_trips4 = None  # Stops can still be modeled without the full frequency profile.
+            bus_stop_alightings4 = dict(bus_stop_boardings4)  # P2: no timetable, so arrivals = boardings.
         return
     survey_inputs4[str(archive)] = digest4(archive)
     with zipfile.ZipFile(archive) as bundle:
@@ -453,11 +456,20 @@ def load_bus_boardings4():
     valid = valid.merge(trips[["trip_id","route_id"]], on="trip_id", validate="many_to_one")
     valid["_bucket"] = (pd.to_timedelta(valid.departure_time, errors="coerce").dt.total_seconds() // 1800)
     valid = valid.loc[valid._bucket.notna()].copy()
+    # P2: alighting stops = every stop except the trip's first stop (used by the 4B bus arrival cap).
+    arrive = stops.sort_values("_seq").loc[lambda f: f.duplicated("trip_id", keep="first")]
+    arrive = arrive.loc[arrive.drop_off_type.ne("1")] if "drop_off_type" in arrive else arrive
+    arrive = arrive.merge(trips[["trip_id","route_id"]], on="trip_id", validate="many_to_one")
+    arrive_time = (arrive.arrival_time.where(arrive.arrival_time.ne(""), arrive.departure_time)
+                   if "arrival_time" in arrive else arrive.departure_time)
+    arrive["_bucket"] = pd.to_timedelta(arrive_time, errors="coerce").dt.total_seconds() // 1800
+    arrive = arrive.loc[arrive._bucket.notna()].copy()
     if BUS_COUNTS4.is_file():
         count_path, key = BUS_COUNTS4, "stop_id"
         observations = pd.read_csv(count_path, dtype={key:str})
         observations[key] = observations[key].map(raw4)
         valid["_key"] = valid.stop_id
+        arrive["_key"] = arrive.stop_id
         bus_source4 = "observed_stop_counts_scheduled_departure_weights"
     else:
         count_path, key = routes_csv, "route_short_name"
@@ -474,6 +486,8 @@ def load_bus_boardings4():
             parent = re.fullmatch(r"(.+?[0-9]{2})[-‐－−][0-9]+", unicodedata.normalize("NFKC", str(value)))
             return norm4(parent[1]) if parent and norm4(parent[1]) in published_codes else code
         valid["_key"] = valid.route_short_name.map(match_code)
+        arrive = arrive.merge(routes[["route_id", "route_short_name"]], on="route_id", validate="many_to_one")
+        arrive["_key"] = arrive.route_short_name.map(match_code)
         bus_source4 = "route_observations" if count_path else "Toei_FY2024_published_route_boardings"
         bus_source4 += "_full_weekday" if len(trips) > len(prepared_trips) else "_prepared_weekday"
     require4(observations[key].is_unique and observations.daily_boardings.notna().all()
@@ -491,6 +505,11 @@ def load_bus_boardings4():
     observed["_boardings"] = observed._key.map(counts) / sizes
     bus_window_boardings4 = observed.groupby(["stop_id","_bucket"])._boardings.sum().to_dict()
     bus_stop_boardings4 = observed.groupby("stop_id")._boardings.sum().to_dict()
+    # P2: each boarder alights once, so spread the same total over the alighting stops.
+    landed = arrive.loc[arrive._key.isin(counts.index)].copy()
+    landed["_alightings"] = landed._key.map(counts) / landed.groupby("_key")._key.transform("size")
+    bus_window_alightings4 = landed.groupby(["stop_id","_bucket"])._alightings.sum().to_dict()
+    bus_stop_alightings4 = landed.groupby("stop_id")._alightings.sum().to_dict()
     coverage = pd.DataFrame({key: counts.index, "reported_daily_boardings": counts.to_numpy(),
                              "assigned_daily_boardings": counts.index.map(
                                  observed.groupby("_key")._boardings.sum()).fillna(0)})
@@ -561,7 +580,8 @@ configuration4 = dict(
     survey_year=SURVEY_YEAR4, boarding_fraction=BOARDING_SHARE4, service_hours=SERVICE_HOURS4,
     destination_decay_minutes=DESTINATION_DECAY_MIN4, participation=RATES4, parcels_per_participant=1,
     pt_kg_per_passenger_km=PT_KG_PER_PASSENGER_KM4, road_kg_per_vehicle_km=ROAD_KG_PER_VEHICLE_KM4,
-    seed=SEED4, epochs=EPOCHS4, cohort_window=COHORT_WINDOW4, mip_seconds=MIP_SECONDS4)
+    seed=SEED4, epochs=EPOCHS4, cohort_window=COHORT_WINDOW4, mip_seconds=MIP_SECONDS4,
+    supply_logic="P1_HALF_UP_P2_BUS_STOPS_WEIGHTS_ARRIVAL_CAP_V1")  # New value = no reuse of older 4C training.
 configuration_file4 = output4 / "run_configuration.json"
 configuration_text4 = json.dumps(configuration4, indent=2)
 legacy_policy4 = output4 / "policy.pt"
@@ -577,4 +597,6 @@ print(f"Step 4 {MODE4.upper()} | {len(coh4):,} cohorts | {len(journeys4):,} jour
 print(f"Matched GTFS stops: {Counter(feed for feed, _ in station_for4)}")
 if "BusToei" in set(tables4["pt_segment_use"].feed_id):
     print(f"Bus boarding input: {bus_source4}", flush=True)
+    print(f"Bus daily boardings assigned: {sum(bus_stop_boardings4.values()):,.0f} | "
+          f"alightings assigned: {sum(bus_stop_alightings4.values()):,.0f}", flush=True)
 ''')
