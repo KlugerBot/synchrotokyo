@@ -1,0 +1,602 @@
+# STEP 4A - full cell copied from docs/RevRL4COCODE.txt, lines 64936-65534.
+# Replace the whole '6. STEP 4' cell in Colab with this code.
+
+# Step 4A. Initialize and verify all four pools, then estimate passenger supply.
+
+# Hide only deprecation warnings, including repeated IPython/Jupyter warnings.
+def _tokyo_cbd_hide_deprecations():
+    import os
+    import re
+    import warnings
+
+    categories = (DeprecationWarning, PendingDeprecationWarning)
+    message = r".*(?:\bdeprecated\b|\bdeprecations?\b|\bscheduled for removal\b|\bwill be removed in (?:a )?future\b)"
+    for category in categories:
+        warnings.filterwarnings("ignore", category=category)
+    warnings.filterwarnings("ignore", message=message)
+
+    # A library can temporarily force all warnings on. Still drop deprecations
+    # at display time, and pass other warnings to the existing display handler.
+    original = warnings.showwarning
+    if not getattr(original, "_tokyo_cbd_deprecation_filter", False):
+        pattern = re.compile(message, re.I | re.S)
+
+        def showwarning(text, category, filename, lineno, file=None, line=None):
+            if (issubclass(category, categories)
+                    or "deprecation" in category.__name__.lower()
+                    or pattern.match(str(text))):
+                return
+            return original(text, category, filename, lineno, file=file, line=line)
+
+        showwarning._tokyo_cbd_deprecation_filter = True
+        warnings.showwarning = showwarning
+
+    # Apply category filters in Python subprocesses as well.
+    options = [value for value in os.environ.get("PYTHONWARNINGS", "").split(",") if value]
+    for category in categories:
+        option = f"ignore::{category.__name__}"
+        options = [value for value in options if value != option]
+        options.append(option)
+    os.environ["PYTHONWARNINGS"] = ",".join(options)
+
+
+_tokyo_cbd_hide_deprecations()
+
+from pathlib import Path
+import json
+import hashlib
+# Restore notebook settings after a Colab restart.
+if not all(name in globals() for name in (
+    'SCREENING_ARMS', 'STEP2_TEST_PROJECT_ROOT', 'select_screening_arm',
+    '_tokyo_cbd_run_block', '_screen_clock', 'reuse_generated_output_slot',
+)):
+    _RESTORE_RL4CO_SETTINGS = True
+    def _tokyo_cbd_run_block(label, source):
+        import linecache
+
+        filename = "<Tokyo CBD " + label + ">"
+        linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
+        exec(compile(source, filename, "exec", dont_inherit=True), globals())
+    _tokyo_cbd_run_block('Step 4A restart · Drive and run settings', '# ============================================================\n# COLAB SETUP A — INSTALL PACKAGES AND MOUNT GOOGLE DRIVE\n# ============================================================\nimport os\nimport warnings\n\nwarnings.filterwarnings("ignore", category=DeprecationWarning)\nwarnings.filterwarnings("ignore", category=PendingDeprecationWarning)\nwarnings.filterwarnings("ignore", category=FutureWarning,\n                        message=r".*(?:deprecat|will be removed|scheduled for removal).*")\n# Child Python processes inherit the same category filters.\ndeprecation_filters = [\n    "ignore::DeprecationWarning", "ignore::PendingDeprecationWarning",\n]\nexisting_filters = os.environ.get("PYTHONWARNINGS", "").split(",")\nos.environ["PYTHONWARNINGS"] = ",".join(dict.fromkeys(\n    item for item in [*existing_filters, *deprecation_filters] if item\n))\nimport importlib.util\nimport subprocess\nimport sys\nfrom pathlib import Path\nfrom google.colab import drive\n\nPACKAGE_SPECS = {\n    "pandas": "pandas",\n    "numpy": "numpy",\n    "scipy": "scipy",\n    "pyarrow": "pyarrow",\n}\n\nmissing = [spec for module, spec in PACKAGE_SPECS.items() if importlib.util.find_spec(module) is None]\nif missing:\n    print("Installing missing packages:", missing)\n    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])\nelse:\n    print("All required packages are already installed.")\n\n# Reuse an existing Drive mount when available.\ncandidates = [Path("/content/drive"), Path("/content/phd_google_drive")]\nDRIVE_MOUNTPOINT = next(\n    (p for p in candidates if os.path.ismount(p) and (p / "MyDrive").is_dir()),\n    None,\n)\n\nif DRIVE_MOUNTPOINT is None:\n    DRIVE_MOUNTPOINT = candidates[0]\n    attempt = 0\n\n    # An occupied mountpoint caused the previous Colab error.\n    # Choose another path without deleting or moving existing files.\n    while DRIVE_MOUNTPOINT.is_symlink() or (\n        DRIVE_MOUNTPOINT.exists()\n        and (not DRIVE_MOUNTPOINT.is_dir() or any(DRIVE_MOUNTPOINT.iterdir()))\n    ):\n        attempt += 1\n        suffix = "" if attempt == 1 else f"_{attempt}"\n        DRIVE_MOUNTPOINT = Path(f"/content/phd_google_drive{suffix}")\n\n    drive.mount(str(DRIVE_MOUNTPOINT))\nelse:\n    print(f"Google Drive already mounted: {DRIVE_MOUNTPOINT}")\n\nROOT = DRIVE_MOUNTPOINT / "MyDrive" / "PhDStage1Colab"\nBASE_DIR = ROOT\n\nprint(f"Drive mount: {DRIVE_MOUNTPOINT}")\nprint(f"Project: {ROOT}")\nprint(f"Project folder exists: {ROOT.is_dir()}")\n\n# STEP 2A.0 — TEST CONFIGURATION\n# Run this cell first. Run 2A.1 onward again when changing modes.\nSTEP2_TEST_FULL_RUN = True     # Set False for an optional reduced screening/journey pilot.\nSTEP2_USE_RL4CO = True          # False: original screening order in a separate folder.\nSTEP2_PILOT_OD_PAIRS = 6\nSTEP2_ROAD_REQUEST_BUDGET = 32  # Per OD and road operating period.\nSTEP2_PT_REQUEST_BUDGET = 32     # Per OD and PT departure window.\nSTEP3_EXPANSION_BUDGET = 256    # Per cohort, for both beam rankings.\nSTEP3_BENCHMARK_COHORTS = 24\nPILOT_TRAIN_EPOCHS = 8\nfor name in ("STEP2_ROAD_REQUEST_BUDGET", "STEP2_PT_REQUEST_BUDGET",\n             "STEP3_EXPANSION_BUDGET", "STEP3_BENCHMARK_COHORTS", "PILOT_TRAIN_EPOCHS"):\n    if not isinstance(globals()[name], int) or globals()[name] <= 0:\n        raise ValueError(f"{name} must be a positive integer.")\n\nfrom hashlib import sha256 as step2_sha256\n\nSTEP2_TEST_PROJECT_ROOT = ROOT\nstep2_mode = "Full" if STEP2_TEST_FULL_RUN else "Pilot"\nfrom time import perf_counter as _screen_clock\n\nSCREENING_TIMES = {}\nSCREENING_ARMS = ("Baseline", "RL4CO")\nMODEL_DIM, MODEL_HEADS, MODEL_DROPOUT = 256, 8, 0.1\nMODEL_LR = 1e-4\nPOMO_STARTS = 4\nPOMO_SCORE_CHUNK = 128\nSTEP4_EXISTING_RUN = None  # Optional exact existing Step 4 run folder.\nSTEP4_MODE = "full"  # "pilot" restricts Step 4 to eight OD–carrier groups per pool.\n\ndef select_screening_arm(arm):\n    global STEP2_USE_RL4CO, STEP2_TEST_FOLDER\n    if arm not in SCREENING_ARMS:\n        raise ValueError(f"Unknown screening arm: {arm}")\n    STEP2_USE_RL4CO = arm == "RL4CO"\n    STEP2_TEST_FOLDER = f"0. TestRL4CO/Step2{step2_mode}-{arm}-AttentionRollout"\n    print(f"[STEP 2] {step2_mode} / {arm}: {STEP2_TEST_PROJECT_ROOT / STEP2_TEST_FOLDER}")\n\n\n\n# Reuse an exact checkpoint identity. Published filenames keep their existing\n# locations; intermediate checkpoints for another identity are left in place.\ndef reuse_generated_output_slot(parent, relative, identity, *, prefix="", preserve_children=False, pointer=None):\n    import hashlib\n    import json\n    import re\n    from pathlib import Path\n\n    arm_root = (Path(STEP2_TEST_PROJECT_ROOT) / STEP2_TEST_FOLDER).resolve()\n    parent, relative = Path(parent), Path(relative)\n    if relative.is_absolute() or not relative.parts or ".." in relative.parts:\n        raise ValueError(f"Unexpected generated output path: {relative}")\n    if not parent.resolve().is_relative_to(arm_root):\n        raise ValueError(f"Output slot lies outside this screening arm: {parent}")\n    marker_name = ".rl4co-output-slot.json"\n    natural = parent / relative\n    pattern = "*/" * (len(relative.parts) - 1) + prefix + "*"\n\n    def valid_slot(path):\n        if path.is_symlink() or not path.resolve().is_relative_to(parent.resolve()):\n            return False\n        parts = path.relative_to(parent).parts\n        return len(parts) == len(relative.parts) and all(\n            re.fullmatch(r"[a-f0-9]{12,64}", part) for part in parts[:-1]\n        ) and bool(re.fullmatch(re.escape(prefix) + r"[a-f0-9]{12,64}", parts[-1]))\n\n    def signed_identity(path):\n        marker = path / marker_name\n        if not marker.is_file():\n            return None\n        try:\n            return json.loads(marker.read_text(encoding="utf-8"))["identity"]\n        except (OSError, ValueError, KeyError, TypeError):\n            return ""\n\n    def commit(path):\n        path.mkdir(parents=True, exist_ok=True)\n        pending = (path / marker_name).with_suffix(".tmp")\n        pending.write_text(json.dumps({"identity": identity}), encoding="utf-8")\n        pending.replace(path / marker_name)\n        return path\n\n    if not valid_slot(natural):\n        raise ValueError(f"Unsafe generated output slot: {natural}")\n    natural_identity = signed_identity(natural)\n    if natural_identity == identity:\n        return natural\n    # Older code could place a valid identity in a different directory. Find\n    # that exact match before making a new slot. A stale pointer cannot select it.\n    for candidate in sorted(parent.glob(pattern)):\n        if valid_slot(candidate) and candidate.is_dir() and signed_identity(candidate) == identity:\n            return candidate\n    if natural_identity is None and (not natural.exists() or natural.is_dir()):\n        # An unmarked legacy directory at the original hash path belongs to\n        # that hash. The native checkpoint reader still verifies its contents.\n        return commit(natural)\n    ordinal = 0\n    width = len(relative.name) - len(prefix)\n    while True:\n        label = hashlib.sha256(f"{identity}:{ordinal}".encode()).hexdigest()[:width]\n        candidate = natural.with_name(prefix + label)\n        if not valid_slot(candidate):\n            raise ValueError(f"Unsafe generated output slot: {candidate}")\n        if not candidate.exists():\n            return commit(candidate)\n        if signed_identity(candidate) == identity:\n            return candidate\n        ordinal += 1\n\n\n\n# Reconnect to the last explicitly selected notebook settings.\nfrom pathlib import Path\nimport json as _settings_json\n_settings_path = ROOT / "0. TestRL4CO" / ".rl4co-notebook-settings.json"\n_settings_names = (\n    "STEP2_TEST_FULL_RUN", "STEP2_PILOT_OD_PAIRS", "STEP2_ROAD_REQUEST_BUDGET",\n    "STEP2_PT_REQUEST_BUDGET", "STEP3_EXPANSION_BUDGET", "STEP3_BENCHMARK_COHORTS",\n    "PILOT_TRAIN_EPOCHS", "MODEL_DIM", "MODEL_HEADS", "MODEL_DROPOUT", "MODEL_LR",\n    "POMO_STARTS", "POMO_SCORE_CHUNK", "STEP4_EXISTING_RUN", "STEP4_MODE",\n)\nif globals().get("_RESTORE_RL4CO_SETTINGS", False):\n    if _settings_path.is_file():\n        _settings = _settings_json.loads(_settings_path.read_text(encoding="utf-8"))\n        globals().update({name: _settings[name] for name in _settings_names if name in _settings})\nelif ROOT.is_dir():\n    _settings_path.parent.mkdir(parents=True, exist_ok=True)\n    _pending = _settings_path.with_suffix(".tmp")\n    _pending.write_text(_settings_json.dumps({name: globals()[name] for name in _settings_names}, default=str),\n                        encoding="utf-8")\n    _pending.replace(_settings_path)\nstep2_mode = "Full" if STEP2_TEST_FULL_RUN else "Pilot"\n\n\ndef step2_od_hash(od_id):\n    return step2_sha256(str(od_id).encode("utf-8")).hexdigest()\n\ndef step2_is_holdout(od_id):\n    return int(step2_od_hash(od_id)[:8], 16) % 5 == 0\n\nselect_screening_arm("Baseline")\n')
+    _RESTORE_RL4CO_SETTINGS = False
+
+def restore_step3_pools(project, screening_arms, scope, full):
+    from pathlib import Path
+    import hashlib
+    import json
+
+    def read_json(path):
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def digest(path):
+        with path.open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+
+    mode = "PRODUCTION" if full else "TEST"
+    manifest_name = "Step3Manifest.json" if full else "Step3Manifest_TEST.json"
+    expected_policy = {"Baseline": "ORIGINAL_ORDER", "RL4CO": "ATTENTION_REINFORCE_POMO_SHARED_STARTS"}
+    required = {"cohorts", "journeys", "journey_movements", "node_occupancy", "vehicle_use", "audit"}
+    pools, issues = {}, []
+    for screening in screening_arms:
+        arm = Path(project) / "0. TestRL4CO" / f"Step2{scope}-{screening}-AttentionRollout"
+        for journey, policy in expected_policy.items():
+            label = f"{screening} screening / {journey} beam"
+            root = arm / "Step3ParcelFeasibility"
+            if screening != journey:
+                root /= journey
+            path = root / mode / manifest_name
+            try:
+                saved = read_json(path)
+                if (saved.get("logic_version") != "V8_CBD_POMO256_OPERATING_PERIOD_AND_2M_RESOURCE_HANDOFF"
+                        or saved.get("run_mode") != mode or saved.get("journey_search_policy", {}).get("method") != policy):
+                    raise ValueError("saved pool uses different Step 3 settings")
+                signature = saved["run_signature"]
+                certificate = root / "Step3FullProductionCertification.json"
+                if full:
+                    proof = read_json(certificate)
+                    if (saved["full_production_certified"] is not True or proof["certified"] is not True
+                            or proof["run_signature"] != signature or Path(proof["manifest"]).resolve() != path.resolve()):
+                        raise ValueError("production certificate does not match the manifest")
+                elif saved["status"] != "COMPLETE_TEST_MODE":
+                    raise ValueError("pilot pool is incomplete")
+
+                active = read_json(arm / "TrainGeometryActiveRun.json")
+                requested = read_json(arm / "TrainGeometryRequestedRun.json")
+                if requested["status"] != "READY" or requested["identity"] != active["identity"]:
+                    raise ValueError("Step 2C has an unfinished route pool")
+                route = Path(read_json(Path(active["run_directory"]) / "Step2MActive.json")["manifest"])
+                if digest(route) != saved["input_contract"]["manifest_sha256"]:
+                    raise ValueError("Step 2C routes changed after this Step 3 pool was built")
+                outputs = saved["outputs"]
+                output_keys = required | ({"pt_segment_use"} if Path(outputs["pt_segment_use"]).is_file() else set())
+                signatures = saved.get("allocation_output_sha256")
+                if signatures is None:
+                    # Older revised pools recorded certificates but no output checksums.
+                    signatures = {name: digest(Path(outputs[name])) for name in output_keys}
+                elif set(signatures) != output_keys:
+                    raise ValueError("the stored output list disagrees with the Step 3 manifest")
+                pools[screening, journey] = {
+                    "manifest": str(path), "certificate": str(certificate), "route_manifest": str(route),
+                    "signature": signature, "manifest_sha256": digest(path),
+                    "certificate_sha256": digest(certificate) if full else None, "output_sha256": signatures,
+                }
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                issues.append(f"{label}: {exc}")
+    if issues:
+        raise RuntimeError("Step 4A needs four complete Step 3 pools. Run the updated Step 3 against "
+                           "the completed Step 2C outputs.\n" + "\n".join(issues))
+    return pools
+
+_expected_pools = {(screening, journey) for screening in SCREENING_ARMS for journey in ("Baseline", "RL4CO")}
+if set(globals().get("STEP3_POOLS", {})) != _expected_pools:
+    STEP3_POOLS = restore_step3_pools(STEP2_TEST_PROJECT_ROOT, SCREENING_ARMS, step2_mode, STEP2_TEST_FULL_RUN)
+    print(f"Step 4A restored {len(STEP3_POOLS)} saved Step 3 pools from Drive.")
+def previous_step4_directory(project, mode, explicit, signature):
+    from pathlib import Path
+    import re
+
+    root = Path(project) / "0. TestRL4CO" / "Step4" / mode
+    if explicit is not None:
+        selected = Path(explicit).resolve()
+        if not selected.is_relative_to(root.resolve()) or len(selected.relative_to(root.resolve()).parts) != 2:
+            raise ValueError(f"STEP4_EXISTING_RUN must be a run directory inside {root}")
+        if not selected.is_dir():
+            raise FileNotFoundError(selected)
+        return selected
+
+    # This is the export directory shown in the previous notebook for the full run.
+    if mode == "full":
+        notebook_run = root / "c5e7bed12a08030f52b0596d097ae4c44e7a343c77773a34397ae7234b2e6683" / "20261112-045355-235210"
+        if any((notebook_run / name).is_file() for name in ("run_configuration.json","benchmark.csv")):
+            if not notebook_run.resolve().is_relative_to(root.resolve()):
+                raise ValueError(f"Unexpected existing Step 4 path: {notebook_run}")
+            return notebook_run
+
+    # If the notebook used a different Drive copy, locate its latest legacy run.
+    candidates = [path.parent for path in root.glob("*/*/run_configuration.json")
+                  if re.fullmatch(r"[a-f0-9]{64}", path.parent.parent.name)
+                  and re.fullmatch(r"(?:[0-9]{8}-[0-9]{6}-[0-9]{6}|current)", path.parent.name)
+                  and path.parent.resolve().is_relative_to(root.resolve())]
+    if candidates:
+        return max(candidates, key=lambda p: (p.name != "current", p.name, (p/"run_configuration.json").stat().st_mtime_ns))
+    # A project without earlier Step 4 output needs one stable default path.
+    return root / signature / "current"
+
+STEP4_RUN_ROOT = previous_step4_directory(
+    STEP2_TEST_PROJECT_ROOT, STEP4_MODE, STEP4_EXISTING_RUN, STEP3_POOLS[("RL4CO","RL4CO")]["signature"])
+print(f"Step 4 original output folder: {STEP4_RUN_ROOT}")
+
+STEP4_CONTEXTS = {}
+# Use the same passenger-path universe in all four pools so additional journey
+# candidates alter access to shared supply without changing modeled demand.
+import pandas as pd
+PT_UNIVERSE_SEGMENTS, chains = {}, set()
+def verified_pool_file4(path, digest):
+    with Path(path).open("rb") as handle:
+        if hashlib.file_digest(handle, "sha256").hexdigest() != digest:
+            raise ValueError(f"The registered Step 3 file changed: {path}")
+    return Path(path)
+
+for pool in STEP3_POOLS.values():
+    manifest = verified_pool_file4(pool["manifest"], pool["manifest_sha256"])
+    outputs = json.loads(manifest.read_text(encoding="utf-8"))["outputs"]
+    for key, digest in pool["output_sha256"].items():
+        verified_pool_file4(outputs[key], digest)
+    if pool["certificate_sha256"]:
+        verified_pool_file4(pool["certificate"], pool["certificate_sha256"])
+    if "pt_segment_use" not in pool["output_sha256"]:
+        continue
+    path = Path(outputs["pt_segment_use"])
+    table = pd.read_parquet(path).sort_values(
+        ["scheduled_departure_time","scheduled_arrival_time","from_stop_sequence"], kind="stable")
+    for row in table.drop_duplicates("pt_resource_id").itertuples(index=False):
+        PT_UNIVERSE_SEGMENTS.setdefault(row.pt_resource_id, row)
+    chains.update(tuple(block.pt_resource_id) for _,block in table.groupby("journey_id", sort=False))
+PT_UNIVERSE_CHAINS = tuple(sorted(chains))
+
+def run_step4_stage(stage, source, *, only_missing=False, load_policy_only=False):
+    import sys
+    from types import ModuleType
+    from pathlib import Path
+    for key in STEP3_POOLS:
+        if stage == "4A":
+            name = "_tokyo_cbd_allocation_" + "_".join(key)
+            module = ModuleType(name)
+            sys.modules[name] = module
+            context = module.__dict__
+            context.update({k: globals()[k] for k in (
+                "STEP3_POOLS","STEP2_TEST_FULL_RUN","STEP2_TEST_PROJECT_ROOT","step2_mode",
+                "STEP4_MODE","STEP4_RUN_ROOT","MODEL_DIM","MODEL_HEADS","MODEL_DROPOUT","MODEL_LR","POMO_STARTS",
+                "PT_UNIVERSE_SEGMENTS","PT_UNIVERSE_CHAINS")})
+            context.update(POOL_KEY4=key, STEP2_TEST_FOLDER=f"0. TestRL4CO/Step2{step2_mode}-{key[0]}-AttentionRollout")
+            STEP4_CONTEXTS[key] = (context, None)
+        context, prior = STEP4_CONTEXTS[key]
+        if only_missing and prior is not None and prior >= stage:
+            continue
+        if stage == "4C":
+            context["STEP4_POLICY_LOAD_ONLY"] = load_policy_only
+        expected = {"4A": None, "4B":"4A", "4C":"4B", "4D":"4C"}
+        if prior not in (expected[stage],stage):
+            raise RuntimeError(f"Run {expected[stage]} for {key} before {stage}.")
+        print(stage, *key, sep=" | ", flush=True)
+        exec(compile(source, f"<Tokyo CBD Step {stage} {key}>", "exec"), context)
+        STEP4_CONTEXTS[key] = (context, stage)
+
+run_step4_stage('4A', '''
+# Step 4A — Full-run configuration, certified inputs and passenger survey
+import sys
+from pathlib import Path
+
+import hashlib
+import importlib.util
+import json
+import subprocess
+import unicodedata
+import zipfile
+from collections import Counter, defaultdict
+
+if any(importlib.util.find_spec(name) is None for name in ("rl4co", "highspy")):
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "rl4co==0.7.0", "highspy"], check=True)
+
+import numpy as np
+import pandas as pd
+import torch
+
+MODE4 = STEP4_MODE  # Full by default; pilot keeps a smaller set of cohorts.
+PROJECT4 = Path(STEP2_TEST_PROJECT_ROOT)
+INPUT4 = PROJECT4 / "4. Output Data"
+SURVEY_ROOT4 = PROJECT4 / "2. PublicTransportationDataKanto"
+BUS_COUNTS4 = SURVEY_ROOT4 / "BusToeiDailyBoardings.csv"  # Optional: stop_id,daily_boardings
+PT_SERVICE4 = SURVEY_ROOT4 / "PTSegmentEmissions.csv"  # Optional: segment,passengers,service_kg
+RATES4 = (0.01, 0.02, 0.05)
+SURVEY_YEAR4 = 2024
+BOARDING_SHARE4 = 0.50                # Applies only to counts combining boarding and alighting.
+SERVICE_HOURS4 = 18.0                 # Uniform daily boarding intensity across service hours.
+DESTINATION_DECAY_MIN4 = 30.0
+PT_KG_PER_PASSENGER_KM4 = {"TRAIN": 0.017, "BUS": 0.063}
+ROAD_KG_PER_VEHICLE_KM4 = {"TRUCK": 0.391, "VAN": 0.164}
+SEED4, EPOCHS4, COHORT_WINDOW4 = 2026, 8, 16
+MIP_SECONDS4 = 300
+DEVICE4 = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+EPS4 = 1e-6
+
+def require4(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+def json4(path):
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+def digest4(path):
+    with Path(path).open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+require4(MODE4 in ("full", "pilot"), "Set MODE4 to full or pilot.")
+# Open only the manifest registered by this Step 3 run and verify its exact route library.
+pool4 = STEP3_POOLS[POOL_KEY4]
+manifest_path4 = Path(pool4["manifest"])
+manifest4 = json4(manifest_path4)
+require4(manifest4["run_signature"] == pool4["signature"], "Step 3 pool identity changed.")
+if STEP2_TEST_FULL_RUN:
+    certificate4 = json4(pool4["certificate"])
+    require4(manifest4["full_production_certified"] and certificate4["certified"]
+             and certificate4["run_signature"] == pool4["signature"]
+             and Path(certificate4["manifest"]).resolve() == manifest_path4.resolve()
+             and manifest4["run_parcel_cohorts"] == manifest4["universe_parcel_cohorts"],
+             "Step 3 certificate, production manifest, or cohort coverage do not match.")
+else:
+    require4(MODE4 == "pilot", "Set STEP4_MODE='pilot' to use uncertified reduced Step 3 inputs.")
+step3_audit4 = pd.read_csv(manifest4["outputs"]["audit"])
+require4(not step3_audit4.status.astype(str).str.upper().isin(("FAIL", "ERROR")).any(),
+         "The Step 3 audit has a failure.")
+source4 = manifest4["input_contract"]["files"]
+mip_source4 = Path(pool4["route_manifest"])
+require4(digest4(mip_source4) == manifest4["input_contract"]["manifest_sha256"],
+         "The selected Step 2M route identity changed.")
+for name4 in ("routes", "pt_segments", "legs"):
+    entry4 = source4[name4]
+    require4(digest4(entry4["path"]) == entry4["sha256"], f"Changed Step 2M source: {name4}")
+POOL_LABEL4 = "-".join(POOL_KEY4)
+# The legacy run directory belongs to the original learned/learned pipeline.
+# The other three pools write only new comparison outputs under it.
+output4 = (STEP4_RUN_ROOT if POOL_KEY4 == ("RL4CO","RL4CO") else
+           STEP4_RUN_ROOT / "comparison_pools" / POOL_LABEL4)
+output4.mkdir(parents=True, exist_ok=True)
+
+tables4 = {name: pd.read_parquet(manifest4["outputs"][name]) for name in
+           ("cohorts", "journeys", "journey_movements", "node_occupancy", "vehicle_use")}
+pt_file4 = Path(manifest4["outputs"]["pt_segment_use"])
+if pt_file4.is_file():
+    tables4["pt_segment_use"] = pd.read_parquet(pt_file4)
+else:
+    require4(not tables4["journeys"].passenger_pt_components.gt(0).any(),
+             "Step 3 reports PT journeys but the PT coefficient file is missing.")
+    tables4["pt_segment_use"] = pd.DataFrame(columns=[
+        "journey_id", "pt_resource_id", "feed_id", "segment_capacity", "transport_mode"])
+coh4, journeys4 = tables4["cohorts"], tables4["journeys"]
+require4(len(coh4) == manifest4["run_parcel_cohorts"]
+         and coh4.cohort_id.is_unique and journeys4.journey_id.is_unique
+         and set(journeys4.cohort_id) == set(coh4.cohort_id)
+         and np.isfinite(coh4.cohort_quantity).all() and (coh4.cohort_quantity >= 0).all(),
+         "Invalid cohort or journey coverage.")
+if MODE4 == "pilot":
+    groups4 = coh4.od_company_group_id.drop_duplicates().sample(
+        n=min(8, coh4.od_company_group_id.nunique()), random_state=SEED4)
+    coh4 = coh4[coh4.od_company_group_id.isin(groups4)]
+    journeys4 = journeys4[journeys4.cohort_id.isin(coh4.cohort_id)]
+    for name4 in ("journey_movements", "node_occupancy", "pt_segment_use", "vehicle_use"):
+        tables4[name4] = tables4[name4][tables4[name4].journey_id.isin(journeys4.journey_id)]
+coh4 = coh4.reset_index(drop=True)
+journeys4 = journeys4.reset_index(drop=True)
+
+source_project4 = PROJECT4
+survey_roots4 = [SURVEY_ROOT4]
+survey_roots4 += [source_project4 / SURVEY_ROOT4.name, PROJECT4, PROJECT4 / "1. Input Data"]
+
+def locate4(name, feed=None, optional=False):
+    roots = list(dict.fromkeys(survey_roots4))
+    for root in roots:
+        candidates = [root / name, root / "GTFS" / name, root / "gtfs" / name]
+        if feed:
+            candidates.insert(0, root / feed / name)
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+    if SURVEY_ROOT4.is_dir():
+        matches = sorted(SURVEY_ROOT4.rglob(name))
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise RuntimeError(f"Multiple copies of {name}. Set SURVEY_ROOT4 to the intended input folder.")
+    if not optional:
+        raise FileNotFoundError(f"Set SURVEY_ROOT4 to the Drive folder containing {name}.")
+
+def rail_stops4(feed):
+    prepared = source_project4 / STEP2_TEST_FOLDER / "Step2BGTFS" / f"{feed}.zip"
+    if not prepared.is_file():
+        prepared = INPUT4 / "Step2BGTFS" / f"{feed}.zip"
+    archive = prepared if prepared.is_file() else locate4(f"{feed}.zip", feed, optional=True)
+    if archive is not None:
+        survey_inputs4[str(archive)] = digest4(archive)
+        with zipfile.ZipFile(archive) as bundle:
+            member = next((name for name in bundle.namelist() if Path(name).name == "stops.txt"), None)
+            require4(member is not None, f"Rail GTFS archive has no stops.txt: {archive}")
+            return pd.read_csv(bundle.open(member), dtype=str).fillna("")
+    for root in dict.fromkeys(survey_roots4):
+        for folder in (root / feed / f"{feed}TrainGTFS", root / f"{feed}TrainGTFS"):
+            stops = folder / "stops.txt"
+            if stops.is_file():
+                survey_inputs4[str(stops)] = digest4(stops)
+                return pd.read_csv(stops, dtype=str).fillna("")
+    raise FileNotFoundError(f"Rail stop mapping for {feed} needs the Step 2B archive at {prepared} "
+                            f"or {feed}.zip / {feed}TrainGTFS/stops.txt under SURVEY_ROOT4.")
+
+BUS_COUNTS4 = BUS_COUNTS4 if BUS_COUNTS4.is_file() else (locate4(BUS_COUNTS4.name, "BusToei", optional=True) or BUS_COUNTS4)
+PT_SERVICE4 = PT_SERVICE4 if PT_SERVICE4.is_file() else (locate4(PT_SERVICE4.name, optional=True) or PT_SERVICE4)
+
+def norm4(value):
+    return "".join(c for c in unicodedata.normalize("NFKC", str(value)).casefold() if c.isalnum())
+
+def raw4(value):
+    return str(value).split("::")[-1]
+
+station_for4 = {}
+bus_window_boardings4, bus_stop_boardings4, bus_source4 = {}, {}, "missing"
+bus_window_alightings4, bus_stop_alightings4 = {}, {}  # P2: bus arrivals for the 4B arrival cap.
+bus_eligible_trips4 = set()
+# FY2024 Toei Bureau of Transportation, average daily boardings by route, column 乗車人員.
+# https://www.kotsu.metro.tokyo.jp/about/information/closing/pdf/r06_closing05.pdf
+def published_toei_routes4():
+    observations = [["CH01",895],["FL01",1092],["RH01",1052],["都01",10763],["市01",2150],["海01",11192],["上01",922],["豊洲01",602],["波01",1461],["都02",20642],["学02",3056],["都03",1029],["学03",5695],["都04",6276],["都05",18604],["学05",2227],["急行05",3999],["都06",9804],["学06",3384],["都07",21499],["茶07",730],["都08",11765],["業10",14483],["木11",5716],["錦11",1847],["陽12",3458],["錦13",9231],["東15",3446],["東16",10146],["錦18",3686],["門19",2279],["新小20",555],["西葛20",5967],["陽20",691],["葛西21",7573],["亀21",5263],["新小21",14351],["門21",1950],["葛西22",878],["里22",7477],["新小22",9071],["錦22",865],["東22",18142],["臨海22",533],["上23",5238],["亀23",2113],["平23",1901],["葛西24",4310],["亀24",4374],["草24",1650],["錦25",16828],["秋26",5818],["上26",2007],["亀26",3042],["西葛26",668],["西葛27",3845],["錦27",4737],["錦28",4127],["平28",1603],["船28",421],["両28",2890],["臨海28",9691],["亀29",6762],["新小29",5524],["門33",8209],["錦37",4396],["草39",5559],["王40",21065],["錦40",724],["王41",2881],["草41",5531],["東42",9705],["草43",2167],["東43",7845],["端44",5793],["王45",1916],["上46",7749],["北47",10525],["里48",731],["王49",5327],["茶51",2193],["王55",7139],["王57",10286],["上58",11341],["上60",1637],["白61",13617],["飯62",349],["草63",12642],["橋63",3369],["飯64",5216],["草64",6754],["池65",5545],["渋66",3091],["練68",147],["上69",7301],["梅70",2768],["高71",1644],["梅74",610],["宿74",1483],["宿75",805],["梅76",1702],["梅77",955],["黒77",2465],["早77",2725],["王78",5631],["早81",1350],["池86",8773],["橋86",1645],["田87",10817],["渋88",1980],["品91",3956],["宿91",2522],["井92",4501],["田92",678],["品93",8314],["反94",207],["浜95",785],["井96",533],["品96",2123],["反96",3189],["品97",5793],["井98",1036],["品98",3852],["品99",9566],["田99",203]]
+    return pd.DataFrame(observations, columns=["route_short_name", "daily_boardings"])
+
+
+def gtfs_table4(bundle, name):
+    member = next((m for m in bundle.namelist() if Path(m).name == name), None)
+    require4(member is not None, f"Prepared BusToei GTFS is missing {name}")
+    return pd.read_csv(bundle.open(member), dtype=str).fillna("")
+
+def load_bus_boardings4():
+    global bus_window_boardings4, bus_stop_boardings4, bus_source4, bus_eligible_trips4
+    global bus_window_alightings4, bus_stop_alightings4
+    # Stop observations take precedence. Route totals use the whole scheduled route.
+    routes_csv = locate4("BusToeiDailyRouteBoardings.csv", "BusToei", optional=True)
+    archive = PROJECT4 / STEP2_TEST_FOLDER / "Step2BGTFS" / "BusToei.zip"
+    if not archive.is_file():
+        archive = locate4("BusToei.zip", "BusToei", optional=True)
+    if archive is None:
+        if BUS_COUNTS4.is_file():
+            obs = pd.read_csv(BUS_COUNTS4, dtype={"stop_id": str})
+            require4(obs.stop_id.is_unique and obs.daily_boardings.ge(0).all(), "Invalid BusToei stop counts.")
+            bus_stop_boardings4 = {raw4(r.stop_id):float(r.daily_boardings) for r in obs.itertuples(index=False)}
+            survey_inputs4[str(BUS_COUNTS4)] = digest4(BUS_COUNTS4)
+            bus_source4 = "stop_observations_uniform_time"
+            bus_eligible_trips4 = None  # Stops can still be modeled without the full frequency profile.
+            bus_stop_alightings4 = dict(bus_stop_boardings4)  # P2: no timetable, so arrivals = boardings.
+        return
+    survey_inputs4[str(archive)] = digest4(archive)
+    with zipfile.ZipFile(archive) as bundle:
+        trips, stops, routes = [gtfs_table4(bundle, name) for name in ("trips.txt","stop_times.txt","routes.txt")]
+    # The prepared feed retains only study-relevant trips. Use the full source
+    # weekday for the route-total denominator when its original tables exist.
+    prep = pd.read_pickle(PROJECT4 / STEP2_TEST_FOLDER / "Step2ARoutingInputs.pkl")
+    original = Path(prep["gtfs_dirs"]["BusToei"])
+    source_date = pd.Timestamp(prep["representative_source_dates"]["BusToei"])
+    prepared_trips = set(trips.trip_id.map(raw4))
+    if all((original/name).is_file() for name in ("trips.txt","stop_times.txt","routes.txt")):
+        def read_raw(name):
+            path = original/name
+            survey_inputs4[str(path)] = digest4(path)
+            return pd.read_csv(path,dtype=str).fillna("")
+        weekday = source_date.day_name().lower()
+        date = source_date.strftime("%Y%m%d")
+        active_services = set()
+        if (original/"calendar.txt").is_file():
+            calendar = read_raw("calendar.txt")
+            active_services.update(calendar.loc[calendar[weekday].eq("1") & calendar.start_date.le(date)
+                                                 & calendar.end_date.ge(date),"service_id"])
+        if (original/"calendar_dates.txt").is_file():
+            exceptions = read_raw("calendar_dates.txt").loc[lambda f: f.date.eq(date)]
+            active_services.update(exceptions.loc[exceptions.exception_type.eq("1"),"service_id"])
+            active_services.difference_update(exceptions.loc[exceptions.exception_type.eq("2"),"service_id"])
+        raw_trips = read_raw("trips.txt")
+        weekday_trips = raw_trips.loc[raw_trips.service_id.isin(active_services)]
+        if active_services and prepared_trips.issubset(set(weekday_trips.trip_id.map(raw4))):
+            trips, stops, routes = weekday_trips, read_raw("stop_times.txt"), read_raw("routes.txt")
+    trips["trip_id"] = trips.trip_id.map(raw4)
+    trips["route_id"] = trips.route_id.map(raw4)
+    routes["route_id"] = routes.route_id.map(raw4)
+    stops["trip_id"] = stops.trip_id.map(raw4)
+    stops["stop_id"] = stops.stop_id.map(raw4)
+    stops["_seq"] = pd.to_numeric(stops.stop_sequence, errors="raise")
+    # P2 fix: keep every stop EXCEPT the trip's final stop (no one boards at the terminus).
+    # The old "~duplicated" kept ONLY the terminus, so bus boardings landed where nobody boards.
+    valid = stops.sort_values("_seq").loc[lambda f: f.duplicated("trip_id", keep="last")]
+    valid = valid.loc[valid.pickup_type.ne("1")] if "pickup_type" in valid else valid
+    valid = valid.merge(trips[["trip_id","route_id"]], on="trip_id", validate="many_to_one")
+    valid["_bucket"] = (pd.to_timedelta(valid.departure_time, errors="coerce").dt.total_seconds() // 1800)
+    valid = valid.loc[valid._bucket.notna()].copy()
+    # P2: alighting stops = every stop except the trip's first stop (used by the 4B bus arrival cap).
+    arrive = stops.sort_values("_seq").loc[lambda f: f.duplicated("trip_id", keep="first")]
+    arrive = arrive.loc[arrive.drop_off_type.ne("1")] if "drop_off_type" in arrive else arrive
+    arrive = arrive.merge(trips[["trip_id","route_id"]], on="trip_id", validate="many_to_one")
+    arrive_time = (arrive.arrival_time.where(arrive.arrival_time.ne(""), arrive.departure_time)
+                   if "arrival_time" in arrive else arrive.departure_time)
+    arrive["_bucket"] = pd.to_timedelta(arrive_time, errors="coerce").dt.total_seconds() // 1800
+    arrive = arrive.loc[arrive._bucket.notna()].copy()
+    if BUS_COUNTS4.is_file():
+        count_path, key = BUS_COUNTS4, "stop_id"
+        observations = pd.read_csv(count_path, dtype={key:str})
+        observations[key] = observations[key].map(raw4)
+        valid["_key"] = valid.stop_id
+        arrive["_key"] = arrive.stop_id
+        bus_source4 = "observed_stop_counts_scheduled_departure_weights"
+    else:
+        count_path, key = routes_csv, "route_short_name"
+        observations = pd.read_csv(count_path, dtype={key:str}) if count_path else published_toei_routes4()
+        observations[key] = observations[key].map(norm4)
+        valid = valid.merge(routes[["route_id", "route_short_name"]], on="route_id", validate="many_to_one")
+        published_codes = set(observations[key])
+        def match_code(value):
+            import re
+            code = norm4(value)
+            if code in published_codes:
+                return code
+            # Variant labels such as 都05-1 share one published parent route total.
+            parent = re.fullmatch(r"(.+?[0-9]{2})[-‐－−][0-9]+", unicodedata.normalize("NFKC", str(value)))
+            return norm4(parent[1]) if parent and norm4(parent[1]) in published_codes else code
+        valid["_key"] = valid.route_short_name.map(match_code)
+        arrive = arrive.merge(routes[["route_id", "route_short_name"]], on="route_id", validate="many_to_one")
+        arrive["_key"] = arrive.route_short_name.map(match_code)
+        bus_source4 = "route_observations" if count_path else "Toei_FY2024_published_route_boardings"
+        bus_source4 += "_full_weekday" if len(trips) > len(prepared_trips) else "_prepared_weekday"
+    require4(observations[key].is_unique and observations.daily_boardings.notna().all()
+             and np.isfinite(observations.daily_boardings).all() and observations.daily_boardings.ge(0).all(),
+             f"Invalid observations in {count_path}")
+    if count_path:
+        survey_inputs4[str(count_path)] = digest4(count_path)
+    else:
+        survey_inputs4["Toei FY2024 route boarding table"] = hashlib.sha256(
+            observations.to_csv(index=False).encode("utf-8")).hexdigest()
+    counts = observations.set_index(key).daily_boardings
+    observed = valid.loc[valid._key.isin(counts.index)].copy()
+    bus_eligible_trips4 = set(observed.trip_id) & prepared_trips
+    sizes = observed.groupby("_key")._key.transform("size")
+    observed["_boardings"] = observed._key.map(counts) / sizes
+    bus_window_boardings4 = observed.groupby(["stop_id","_bucket"])._boardings.sum().to_dict()
+    bus_stop_boardings4 = observed.groupby("stop_id")._boardings.sum().to_dict()
+    # P2: each boarder alights once, so spread the same total over the alighting stops.
+    landed = arrive.loc[arrive._key.isin(counts.index)].copy()
+    landed["_alightings"] = landed._key.map(counts) / landed.groupby("_key")._key.transform("size")
+    bus_window_alightings4 = landed.groupby(["stop_id","_bucket"])._alightings.sum().to_dict()
+    bus_stop_alightings4 = landed.groupby("stop_id")._alightings.sum().to_dict()
+    coverage = pd.DataFrame({key: counts.index, "reported_daily_boardings": counts.to_numpy(),
+                             "assigned_daily_boardings": counts.index.map(
+                                 observed.groupby("_key")._boardings.sum()).fillna(0)})
+    coverage["status"] = np.where(coverage[key].isin(observed._key), "matched", "no_scheduled_match")
+    missing = sorted(set(valid._key) - set(counts.index))
+    if missing:
+        coverage = pd.concat([coverage, pd.DataFrame({key:missing,"status":"no_boarding_observation"})],
+                             ignore_index=True)
+    coverage.to_csv(output4 / "bus_boarding_source_coverage.csv", index=False)
+
+
+
+boardings4 = {}
+survey_audit4 = []
+survey_inputs4 = {}
+for feed4 in sorted({seg.feed_id for seg in PT_UNIVERSE_SEGMENTS.values()}):
+    if feed4 == "BusToei":
+        load_bus_boardings4()
+        continue
+
+    stops4 = rail_stops4(feed4)
+    station_path4 = locate4(feed4 + "TrainStationInformation.json", feed4)
+    survey_path4 = locate4(feed4 + "TrainPassengerSurvey.json", feed4)
+    for path4 in (station_path4, survey_path4):
+        survey_inputs4[str(path4)] = digest4(path4)
+    station_meta4 = json4(station_path4)
+    survey4 = json4(survey_path4)
+    records4 = {}
+    for record4 in survey4:
+        values4 = [v for v in record4["odpt:passengerSurveyObject"] if v["odpt:surveyYear"] <= SURVEY_YEAR4]
+        if not values4:
+            continue
+        value4 = max(values4, key=lambda v: v["odpt:surveyYear"])
+        ids4 = tuple(sorted(set(record4["odpt:station"])))
+        include4 = record4["odpt:includeAlighting"]
+        key4 = (feed4, ids4)
+        item4 = (value4["odpt:surveyYear"], float(value4["odpt:passengerJourneys"]), include4)
+        require4(key4 not in records4 or records4[key4] == item4, f"Conflicting survey totals: {key4}")
+        records4[key4] = item4
+    groups_by_station4 = defaultdict(set)
+    for key4, (year4, count4, include4) in records4.items():
+        boardings4[key4] = count4 * (BOARDING_SHARE4 if include4 else 1)
+        for station4 in key4[1]:
+            groups_by_station4[station4].add(key4)
+        survey_audit4.append(dict(feed=feed4, stations="|".join(key4[1]), year=year4,
+                                 reported_count=count4, include_alighting=include4,
+                                 daily_boardings=boardings4[key4]))
+    by_code4, by_name4 = defaultdict(set), defaultdict(set)
+    for station4 in station_meta4:
+        groups4 = groups_by_station4[station4["owl:sameAs"]]
+        by_code4[norm4(station4.get("odpt:stationCode", ""))].update(groups4)
+        name4 = station4.get("odpt:stationTitle", {}).get("ja") or station4.get("dc:title", "")
+        by_name4[norm4(name4)].update(groups4)
+    for stop4 in stops4.itertuples(index=False):
+        code4 = norm4(getattr(stop4, "stop_code", ""))
+        groups4 = (by_code4[code4] if code4 else set()) or by_name4[norm4(stop4.stop_name)]
+        if len(groups4) == 1:
+            station_for4[feed4, stop4.stop_id] = next(iter(groups4))
+
+pd.DataFrame(survey_audit4).to_csv(output4 / "survey_station_groups.csv", index=False)
+pt_source4 = pd.read_parquet(source4["pt_segments"]["path"])
+legs4 = pd.read_parquet(source4["legs"]["path"], columns=["route_candidate_id", "exact_boarded_ride_id", "mode", "distance_m"])
+for path4 in (BUS_COUNTS4, PT_SERVICE4):
+    if path4.is_file():
+        survey_inputs4[path4.name] = digest4(path4)
+configuration4 = dict(
+    mode=MODE4, source_signature=manifest4["run_signature"], survey_inputs=survey_inputs4,
+    survey_year=SURVEY_YEAR4, boarding_fraction=BOARDING_SHARE4, service_hours=SERVICE_HOURS4,
+    destination_decay_minutes=DESTINATION_DECAY_MIN4, participation=RATES4, parcels_per_participant=1,
+    pt_kg_per_passenger_km=PT_KG_PER_PASSENGER_KM4, road_kg_per_vehicle_km=ROAD_KG_PER_VEHICLE_KM4,
+    seed=SEED4, epochs=EPOCHS4, cohort_window=COHORT_WINDOW4, mip_seconds=MIP_SECONDS4,
+    supply_logic="P1_HALF_UP_P2_BUS_STOPS_WEIGHTS_ARRIVAL_CAP_V1")  # New value = no reuse of older 4C training.
+configuration_file4 = output4 / "run_configuration.json"
+configuration_text4 = json.dumps(configuration4, indent=2)
+legacy_policy4 = output4 / "policy.pt"
+legacy_log4 = output4 / "training.csv"
+legacy_test4 = output4 / "policy_test.csv"
+legacy_training_matches4 = (
+    configuration_file4.is_file() and json4(configuration_file4) == json.loads(configuration_text4)
+    and legacy_policy4.is_file() and legacy_log4.is_file() and legacy_test4.is_file()
+    and legacy_test4.stat().st_mtime_ns >= max(configuration_file4.stat().st_mtime_ns, legacy_policy4.stat().st_mtime_ns))
+if not configuration_file4.is_file() or configuration_file4.read_text(encoding="utf-8") != configuration_text4:
+    configuration_file4.write_text(configuration_text4, encoding="utf-8")
+print(f"Step 4 {MODE4.upper()} | {len(coh4):,} cohorts | {len(journeys4):,} journeys | policy device {DEVICE4}")
+print(f"Matched GTFS stops: {Counter(feed for feed, _ in station_for4)}")
+if "BusToei" in set(tables4["pt_segment_use"].feed_id):
+    print(f"Bus boarding input: {bus_source4}", flush=True)
+    print(f"Bus daily boardings assigned: {sum(bus_stop_boardings4.values()):,.0f} | "
+          f"alightings assigned: {sum(bus_stop_alightings4.values()):,.0f}", flush=True)
+''')
