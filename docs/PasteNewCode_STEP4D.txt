@@ -1,4 +1,4 @@
-# STEP 4D - full cell copied from docs/RevRL4COCODE.txt, lines 66559-67000.
+# STEP 4D - full cell copied from docs/RevRL4COCODE.txt, lines 66559-67017.
 # Replace the whole 'STEP 4D' cell in Colab with this code.
 
 # Step4D. Resume this stage from verified Drive inputs.
@@ -76,7 +76,14 @@ def audit4(case, x, y):
         "same_day_match": abs(float(same4 @ x) - case.service) if np.isfinite(case.service) else 0,
         "passenger_load": np.max(P4 @ x - pt_load4, initial=0),
     }
-    return {"valid": max(failures.values()) <= 1e-4, **failures}
+    # Same-day parcels the method could NOT deliver within the day, versus L (a result, not an error).
+    shortfall = max(0.0, case.service - float(same4 @ x)) if np.isfinite(case.service) else 0.0
+    others = [v for k, v in failures.items() if k != "same_day_match"]
+    return {"valid": max(failures.values()) <= 1e-4,
+            "valid_except_same_day": max(others) <= 1e-4,  # All physical/capacity rules hold.
+            "same_day_shortfall": shortfall,
+            "same_day_fulfilled_share": float(same4 @ x) / case.service if np.isfinite(case.service) and case.service > 0 else 1.0,
+            **failures}
 
 def build_mip4(case, objective=None):
     base = vstack([D4, R4, csr_matrix(pt_credit4.astype(float)[None, :]),
@@ -148,7 +155,8 @@ def solve4(case, start=None, objective=None):
         indices = np.arange(J4 + K4, dtype=np.int32)
         values = np.r_[start, dispatch_vector4(start)].astype(float)
         status = solver.setSolution(len(indices), indices, values)
-        require4(status == highspy.HighsStatus.kOk, f"Could not submit learned start: {status}")
+        require4(status in (highspy.HighsStatus.kOk, highspy.HighsStatus.kWarning),
+                 f"Could not submit learned start: {status}")
     before = time.perf_counter()
     solver.run()
     elapsed = time.perf_counter() - before
@@ -402,9 +410,18 @@ for case4 in known_cases4.values():
         x4, _, _ = rollout4(case4, SEED4+99001, model4)
         elapsed4 = time.perf_counter() - started4
         y4 = dispatch_vector4(x4)
-        valid4 = audit4(case4, x4, y4)["valid"]
-        export4(case4, method4, x4, y4, elapsed4, "feasible" if valid4 else "failed_audit")
+        audit_result4 = audit4(case4, x4, y4)
+        valid4 = audit_result4["valid_except_same_day"]
+        shortfall4 = int(round(audit_result4["same_day_shortfall"]))
+        if not valid4:
+            status4 = "failed_audit"  # A capacity/demand/PT rule is broken.
+        elif shortfall4:
+            status4 = f"short_of_L_by_{shortfall4}"  # Feasible, but misses the same-day target L.
+        else:
+            status4 = "feasible"
+        export4(case4, method4, x4, y4, elapsed4, status4)
         if method4 == "rl4co":
+            # The warm start may be short of L. HiGHS checks it and completes or discards it.
             learned4 = x4 if valid4 else None
             learned_seconds4 = elapsed4
     export4(case4, "milp_cold", *solve4(case4))
