@@ -66951,33 +66951,6 @@ def remove_superseded_case_exports4():
 
 
 
-
-# P3b: close the small same-day gap left by greedy/RL4CO. Keep every same-day parcel the
-# heuristic already placed (lower bounds) and let the MILP add only what is missing to reach L.
-REPAIR_SECONDS4 = 60
-
-def repair_to_l4(case, x, method):
-    checkpoint = step4d_cache4(case, "repair-" + method, start=x)
-    cached, result = load_solver_checkpoint4(checkpoint)
-    if cached is not None:
-        return result.get("x"), result.get("y"), cached[0]
-    solver = build_mip4(case)
-    solver.setOptionValue("time_limit", float(REPAIR_SECONDS4))
-    keep = np.flatnonzero(same4 & (x > 0)).astype(np.int32)
-    solver.changeColsBounds(len(keep), keep, x[keep].astype(float), case.upper[keep].astype(float))
-    started = time.perf_counter()
-    solver.run()
-    elapsed = time.perf_counter() - started
-    solution = solver.getSolution()
-    new_x = new_y = None
-    if solution.value_valid:
-        values = np.rint(np.asarray(solution.col_value))
-        if audit4(case, values[:J4], values[J4:])["valid"]:
-            new_x, new_y = values[:J4], values[J4:]
-    arrays = {} if new_x is None else dict(x=new_x, y=new_y)
-    save_solver_checkpoint4(checkpoint, [elapsed], **arrays)
-    return new_x, new_y, elapsed
-
 for case4 in known_cases4.values():
     for method4, model4 in (("greedy", None), ("rl4co", policy4)):
         started4 = time.perf_counter()
@@ -66985,16 +66958,7 @@ for case4 in known_cases4.values():
         elapsed4 = time.perf_counter() - started4
         y4 = dispatch_vector4(x4)
         valid4 = audit4(case4, x4, y4)["valid"]
-        status4 = "feasible"
-        if not valid4:
-            fixed_x4, fixed_y4, repair_seconds4 = repair_to_l4(case4, x4, method4)
-            elapsed4 += repair_seconds4  # Repair time counts toward the method time.
-            if fixed_x4 is not None:
-                gap4 = int(case4.service - same4 @ x4)
-                x4, y4, valid4, status4 = fixed_x4, fixed_y4, True, f"feasible_after_repair_gap{gap4}"
-            else:
-                status4 = "failed_audit"
-        export4(case4, method4, x4, y4, elapsed4, status4)
+        export4(case4, method4, x4, y4, elapsed4, "feasible" if valid4 else "failed_audit")
         if method4 == "rl4co":
             learned4 = x4 if valid4 else None
             learned_seconds4 = elapsed4
