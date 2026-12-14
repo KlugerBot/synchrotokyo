@@ -65,10 +65,15 @@ exactly to L0 with no residual. Shares are renormalized to the top-3 base.
 | JP Post | ゆうパック | 1,128,020,000 | 23.33% |
 | **Total (L0)** | | **4,835,770,000** | 100% |
 
-**Reference.** MLIT「令和7年度 宅配便・メール便取扱実績について」(2025-11-13).
-Keywords to find the numbers: search the release/別紙 for **「宅配便」「トラック運送」
-「宅急便」「飛脚宅配便」「ゆうパック」「便名別」**. The truck figure is 50億6393万個
-(all carriers); the three services above are the top-3 subtotal.
+**Reference.**
+- **Fiscal year: FY2025 (令和7年度).**
+- MLIT「令和7年度 宅配便・メール便取扱実績について」, published 2025-11-13.
+- Link: https://www.mlit.go.jp/report/press/jidosha04_hh_000341.html (release index;
+  the FY2025 edition is the 2025-11-13 entry) — the FY2024 edition used for cross-check
+  is at the same path dated 2025-08-27.
+- Keywords: search the release/別紙 for **「宅配便」「トラック運送」「宅急便」
+  「飛脚宅配便」「ゆうパック」「便名別」**. The truck figure is 50億6393万個 (all
+  carriers); the three services above are the top-3 subtotal.
 
 ---
 
@@ -99,11 +104,16 @@ reference. "Establishment" 事業所 = one physical place of business, not the c
 (Lower-reference establishment basis α=12.18% would give 588,997,000 total.)
 
 **References.**
-- National totals: 令和3年経済センサス‐活動調査 産業横断的集計（確報）, 総務省・経産省,
-  2023-06-27. Keywords: **「事業所数 5,156,063」「従業者数 57,944,956」「産業横断的集計」**.
-  PDF: r03_kakuho_yyk.pdf (METI). Machine-readable: e-Stat 統計表 **9-2**.
-- Tokyo totals: 令和3年経済センサス‐活動調査報告（産業横断的集計 東京都概況）, 東京都.
-  Keywords: **「民営事業所 62万8239」「従業者 959万2059」**.
+- **Survey year: 2021 (令和3年経済センサス‐活動調査); results published 2023-06-27.**
+- National totals: 令和3年経済センサス‐活動調査 産業横断的集計（確報）, 総務省・経産省.
+  - Link (press/PDF r03_kakuho_yyk.pdf): https://www.meti.go.jp/statistics/tyo/census/r3result/pdf/r03_kakuho_yyk.pdf
+  - Link (overview): https://www.stat.go.jp/data/e-census/2021/kekka/pdf/k_outline.pdf
+  - Machine-readable table 9-2 (全国・都道府県・市区町村): https://www.e-stat.go.jp/stat-search/files?stat_infid=000040067886
+  - Keywords: **「事業所数 5,156,063」「従業者数 57,944,956」「産業横断的集計」**.
+- Tokyo totals: 令和3年経済センサス‐活動調査報告（産業横断的集計 東京都概況）, 東京都
+  (survey 2021, 東京都 publication 2023-09-28).
+  - Link: https://www.toukei.metro.tokyo.lg.jp/ecensus/kzsensuska/2021/ka21t10000.htm
+  - Keywords: **「民営事業所 62万8239」「従業者 959万2059」**.
 
 ---
 
@@ -145,11 +155,17 @@ used with the 0.237 base and 0.578 upper-sensitivity variant.
 | JP Post | 44,330,000 | 121,452 |
 | **Total** | **190,040,000** | **520,660** |
 
-**Reference.** 第11回全国貨物純流動調査 (2021) (V) 都道府県間流動表-その2（代表輸送機関別
-流動量）, 表番号 5-1-1, 調査年2021. **In this repo: `docs/1. EStat Inter Prefecture Flow
-FY2021.xlsx`.** Keywords to re-verify: open sheet **「宅配便等混載」**, find row
-**「発都道府県：東京都」**, read column **「東京都」(着) = 18,698.4009」** and column
-**「合計」= 78,762.4848」**. (The **「合計」sheet** gives the all-mode 416,332.86 / 720,054.47.)
+**Reference.**
+- **Survey year: 2021 (第11回全国貨物純流動調査 / 物流センサス); tables published 2023-03-31.**
+- 第11回全国貨物純流動調査 (V) 都道府県間流動表-その2（代表輸送機関別流動量）, 表番号 5-1-1.
+- **In this repo: `docs/1. EStat Inter Prefecture Flow FY2021.xlsx`** (download the FY2021
+  table — NOT the FY2015 one with the same table number).
+- Link (e-Stat, (V) 都道府県間流動表-その2, filter 調査年 **2021年**):
+  https://www.e-stat.go.jp/stat-search/files?toukei=00600620&tstat=000001103136&tclass1=000001103142
+- Link (MLIT download hub): https://www.mlit.go.jp/sogoseisaku/transport/sosei_transport_fr_000074.html
+- Keywords to re-verify: open sheet **「宅配便等混載」**, row **「発都道府県：東京都」**,
+  column **「東京都」(着) = 18,698.4009**, column **「合計」= 78,762.4848**.
+  (The **「合計」sheet** gives the all-mode 416,332.86 / 720,054.47.)
 
 ---
 
@@ -222,15 +238,25 @@ Sits between the office-only (37.12%) and resident-only (5.19%) extremes — the
 using both drivers.
 
 **References.**
-- β corroboration (values only, not the ratio): METI 令和6年度 電子商取引に関する市場調査.
-  Keywords: **「BtoC-EC 物販系 15兆2,194億」「CtoC-EC 2兆5,269億」「BtoB-EC 514兆4,069億」**.
-- Re-delivery: MLIT 宅配便の再配達率サンプル調査. Keywords: **「再配達率 約8%」**.
-- 33% facility share: 6th 東京都市圏物資流動調査 中間報告 (2025-10-24). Keywords:
-  **「個人宅」「配送」「物流施設」「33%」**.
-- Ward employment: 令和3年経済センサス (区市町村別), e-Stat. Keywords:
-  **「千代田区 従業者数」「中央区」「港区」**. (港区 confirm: 41,220事業所 / 1,134,499人.)
-- Ward population: 住民基本台帳による東京都の世帯と人口 令和5年. Keywords:
-  **「区市町村別人口」「千代田区」「中央区」「港区」**.
+- β corroboration (values only, not the ratio): METI 令和6年度 電子商取引に関する市場調査
+  (**data year: 2024 / 令和6年度; published 2025-08-26**).
+  - Link (press): https://www.meti.go.jp/press/2025/08/20250826005/20250826005.html
+  - Link (report PDF): https://www.meti.go.jp/policy/it_policy/statistics/outlook/250826_houkokusho.pdf
+  - Keywords: **「BtoC-EC 物販系 15兆2,194億」「CtoC-EC 2兆5,269億」「BtoB-EC 514兆4,069億」**.
+- Re-delivery: MLIT 宅配便の再配達率サンプル調査 (**latest sample: FY2025 / 令和7年, ~8.3–8.4%**).
+  - Link: https://www.mlit.go.jp/seisakutokatsu/freight/re_delivery_research.html
+  - Keywords: **「再配達率 約8%」**.
+- 33% facility share: 第6回 東京都市圏物資流動調査 中間報告 (**survey 2023–24 / 令和5–6年度;
+  interim published 2025-10-24**).
+  - Link: https://www.metro.tokyo.lg.jp/information/press/2025/10/2025102404
+  - Keywords: **「個人宅」「配送」「物流施設」「33%」**.
+- Ward employment: 令和3年経済センサス‐活動調査 (区市町村別) (**survey year: 2021**).
+  - Link (e-Stat): https://www.e-stat.go.jp/stat-search/files?tstat=000001145590
+  - Link (港区 confirm, 41,220事業所 / 1,134,499人): https://www.city.minato.tokyo.jp/toukeichousa/kuse/toke/jigyosho/r3jugyosha.html
+  - Keywords: **「千代田区 従業者数」「中央区」「港区」**.
+- Ward population: 住民基本台帳による東京都の世帯と人口 (**data date: 令和5年1月1日 / 2023-01-01**).
+  - Link: https://www.toukei.metro.tokyo.lg.jp/juukiy/2023/jy23000001.htm
+  - Keywords: **「区市町村別人口」「千代田区」「中央区」「港区」**.
 
 ---
 
@@ -251,9 +277,11 @@ gravity/independence approximation (`w3 × w3`). It can be replaced with a *meas
 number if the **中央区・港区・千代田区 self-cells** are extracted from the
 **東京都市圏物資流動調査 区市町村間OD表** — i.e. open the ward-to-ward OD matrix and read
 the three diagonal/among-3-ward cells directly. That is the single data pull that would
-turn Flow 3 from an estimate into a measured value. (Source: 6th 東京都市圏物資流動調査,
-区市町村間OD; tokyo-pt.jp/data or e-Stat 東京都市圏物資流動調査, keyword **「区市町村間」
-「OD」「発着」**.)
+turn Flow 3 from an estimate into a measured value.
+- **Source: 第6回 東京都市圏物資流動調査 区市町村間OD表 (survey year 2023–24 / 令和5–6年度).**
+- Link (data portal): https://www.tokyo-pt.jp/data
+- Link (e-Stat 東京都市圏物資流動調査): https://www.e-stat.go.jp/stat-search?page=1&survey=1&toukei=00600520
+- Keywords: **「区市町村間」「OD」「発着」「中央区」「港区」「千代田区」**.
 
 **Numbers** (α = 16.55% employee basis, r = 0.2374, β = 0.32, w3 = 15.41%):
 
