@@ -39,13 +39,13 @@ The previous methodology had two flaws that inflated demand:
 | Level | Flow | Joint 3-company /yr |
 |---|---|---|
 | L0 | National (truck, top-3) | 4,835,770,000 |
-| L1 | Tokyo-origin (α = 12.18%, estab basis) | 588,997,000 |
-| L2 | Stays in Tokyo (× r = 0.2374) | 139,880,000 |
-| L4a | 3-ward → 23-ward (origin in 3 wards) | 21,557,000 |
-| L4b | 23-ward → 3-ward (dest in 3 wards) | 21,557,000 |
-| L4c | Within 3 wards only | 3,322,000 |
+| L1 | Tokyo-origin (α = 16.55%, employee basis) | 800,500,000 |
+| L2 | Stays in Tokyo (× r = 0.2374) | 190,040,000 |
+| L4a | 3-ward → 23-ward (origin in 3 wards) | 29,288,000 |
+| L4b | 23-ward → 3-ward (dest in 3 wards) | 29,288,000 |
+| L4c | Within 3 wards only | 4,514,000 |
 
-All per-level, per-company numbers and the logic/sources are below.
+All per-level, per-company numbers (annual + daily) and the logic/sources are below.
 
 ---
 
@@ -76,26 +76,27 @@ Keywords to find the numbers: search the release/別紙 for **「宅配便」「
 
 **Logic.** Replace the GDP bridge with a **parcel-origin share** `α` = Tokyo's share
 of national business activity, because parcels ship from physical business locations.
-Two bases give an honest uncertainty band:
-- establishment count (preferred — not inflated by large HQ office towers): `α = 12.18%`
-- employee count (upper variant): `α = 16.55%`
+We use the **employee basis**: Tokyo's share of national employees. Employees scale
+with the volume of business activity (and thus outbound shipping) better than a raw
+establishment count, which treats a one-person office and a large distribution centre
+as equal.
 
 ```
-α_estab = 628,239 / 5,156,063     = 12.1845%
-α_emp   = 9,592,059 / 57,944,956  = 16.5537%
+α = 9,592,059 / 57,944,956 = 16.5537%   (employee basis, used)
 ```
-("Establishment" 事業所 = one physical place of business, not the company.)
+(Alternative establishment basis = 628,239 / 5,156,063 = 12.18%, shown only as a lower
+reference. "Establishment" 事業所 = one physical place of business, not the company.)
 
-**Numbers** (`L1 = L0 × α`):
+**Numbers** (`L1 = L0 × α`, α = 16.55%):
 
-| Carrier | L1 at α=12.18% | L1 at α=16.55% |
-|---|---|---|
-| Yamato | 290,400,000 | 394,500,000 |
-| Sagawa | 161,400,000 | 219,300,000 |
-| JP Post | 137,400,000 | 186,700,000 |
-| **Total** | **588,997,000** | **800,500,000** |
+| Carrier | L1 /yr |
+|---|---|
+| Yamato | 394,500,000 |
+| Sagawa | 219,300,000 |
+| JP Post | 186,700,000 |
+| **Total** | **800,500,000** |
 
-Headline uses the establishment basis (α = 12.18%).
+(Lower-reference establishment basis α=12.18% would give 588,997,000 total.)
 
 **References.**
 - National totals: 令和3年経済センサス‐活動調査 産業横断的集計（確報）, 総務省・経産省,
@@ -135,14 +136,14 @@ more than doubled the intra-Tokyo count.
 shipper base excludes retail/individual senders. So `r` is a parcel-relevant *proxy*,
 used with the 0.237 base and 0.578 upper-sensitivity variant.
 
-**Numbers** (`L2 = L1(α=12.18%) × 0.2374`):
+**Numbers** (`L2 = L1(α=16.55%) × 0.2374`):
 
-| Carrier | L2 /yr |
-|---|---|
-| Yamato | 68,940,000 |
-| Sagawa | 38,310,000 |
-| JP Post | 32,630,000 |
-| **Total** | **139,880,000** |
+| Carrier | L2 /yr | L2 /day (÷365) |
+|---|---|---|
+| Yamato | 93,660,000 | 256,602 |
+| Sagawa | 52,050,000 | 142,606 |
+| JP Post | 44,330,000 | 121,452 |
+| **Total** | **190,040,000** | **520,660** |
 
 **Reference.** 第11回全国貨物純流動調査 (2021) (V) 都道府県間流動表-その2（代表輸送機関別
 流動量）, 表番号 5-1-1, 調査年2021. **In this repo: `docs/1. EStat Inter Prefecture Flow
@@ -240,21 +241,37 @@ using both drivers.
 1. **3-ward → 23-ward (origin in 3 wards):** `P2 × w3`
 2. **23-ward → 3-ward (destination in 3 wards):** `P2 × w3`
 3. **Within 3 wards only (都心3区内々):** `P2 × w3 × w3` (gravity/independence
-   approximation; replace with the 物資流動調査 区市町村 OD self-cells if obtained).
+   approximation).
 
 Per-carrier uses the same `w3` (uniform carrier-mix assumption — no ward×carrier data
 exists).
 
-**Numbers** (α = 12.18%, r = 0.2374, β = 0.32, w3 = 15.41%):
+**Open improvement (the "to-do" for the within-3-ward flow).** Flow 3 currently uses a
+gravity/independence approximation (`w3 × w3`). It can be replaced with a *measured*
+number if the **中央区・港区・千代田区 self-cells** are extracted from the
+**東京都市圏物資流動調査 区市町村間OD表** — i.e. open the ward-to-ward OD matrix and read
+the three diagonal/among-3-ward cells directly. That is the single data pull that would
+turn Flow 3 from an estimate into a measured value. (Source: 6th 東京都市圏物資流動調査,
+区市町村間OD; tokyo-pt.jp/data or e-Stat 東京都市圏物資流動調査, keyword **「区市町村間」
+「OD」「発着」**.)
+
+**Numbers** (α = 16.55% employee basis, r = 0.2374, β = 0.32, w3 = 15.41%):
 
 | Carrier | P2 (L2) /yr | 3→23 /yr | 23→3 /yr | within-3 /yr |
 |---|---|---|---|---|
-| Yamato | 68,940,000 | 10,624,000 | 10,624,000 | 1,637,000 |
-| Sagawa | 38,310,000 | 5,904,000 | 5,904,000 | 910,000 |
-| JP Post | 32,630,000 | 5,029,000 | 5,029,000 | 775,000 |
-| **Total** | **139,880,000** | **21,557,000** | **21,557,000** | **3,322,000** |
+| Yamato | 93,660,000 | 14,434,000 | 14,434,000 | 2,224,000 |
+| Sagawa | 52,050,000 | 8,022,000 | 8,022,000 | 1,236,000 |
+| JP Post | 44,330,000 | 6,832,000 | 6,832,000 | 1,053,000 |
+| **Total** | **190,040,000** | **29,288,000** | **29,288,000** | **4,514,000** |
 
-(Divide by 365 for daily figures, e.g. joint within-3 ≈ 9,100 parcels/day.)
+**Daily** (÷365):
+
+| Carrier | P2 /day | 3→23 /day | 23→3 /day | within-3 /day |
+|---|---|---|---|---|
+| Yamato | 256,602 | 39,546 | 39,546 | 6,095 |
+| Sagawa | 142,606 | 21,977 | 21,977 | 3,387 |
+| JP Post | 121,452 | 18,717 | 18,717 | 2,885 |
+| **Total** | **520,660** | **80,241** | **80,241** | **12,366** |
 
 ---
 
@@ -263,7 +280,7 @@ exists).
 | Quantity | Status | Source |
 |---|---|---|
 | L0 per-carrier counts | Hard data | MLIT FY2025 |
-| `α` (Tokyo origin share) | Hard data; basis is a stated choice (12.18–16.55%) | 2021 経済センサス |
+| `α` = 16.55% (Tokyo origin share, employee basis) | Hard data | 2021 経済センサス |
 | **`r` = 0.2374** | **Measured** | 2021 物流センサス, `docs/1. EStat ... FY2021.xlsx`, 宅配便等混載 |
 | Ward employment & population | Hard data | 2021 経済センサス; 2023 住基 |
 | **β = 0.32 (0.30–0.35)** | Triangulated estimate | METI EC + MLIT re-delivery + 6th 物資流動調査 |
