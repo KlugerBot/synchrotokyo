@@ -1,4 +1,4 @@
-# STEP3 - full cell copied from docs/RevRL4COCODE.txt, lines 57368-64348.
+# STEP3 - full cell copied from docs/RevRL4COCODE.txt, lines 57399-64504.
 # Replace the whole STEP3 cell in Colab with this code.
 
 # Step 3. Rebuild each beam ranking against each independently certified Step 2 pool.
@@ -399,7 +399,7 @@ HUB_CAPACITY = 477_105.0
 #   11.8% of respondents use parcel lockers such as PUDO (multiple answers allowed).
 #   This is a share of users, not a measured share of parcels.
 # Planned use: a soft target of about 10% of daily parcels on ODs ending at HH_n
-#   (about 100,194 of 1,001,935 parcels/day). If PUDO capacity cannot absorb it,
+#   (about 975 of 9,754 parcels/day on the CBD_DEMAND_BASIS below). If PUDO capacity cannot absorb it,
 #   PUDOs used at full capacity is acceptable and the remainder stays unmet.
 # This is separate from multimodal_target_share in SCENARIOS (10/15/20% PT share).
 
@@ -443,6 +443,29 @@ ACTIVE_CARRIERS = {
     "JPPOST": {
         "demand_column": "daily_parcels_jppost",
         "company": "Japan Post",
+    },
+}
+
+# CBD PARCEL DEMAND BASIS (docs/wardparcelreasoning.md v2, Level 4, flow 3).
+# Every retained OD has both ends inside Chiyoda / Chuo / Minato, so the model
+# carries the within-3-ward flow only: 9,754 parcels/day (FY2025 yearly / 365).
+# Step 2 used demand only as an on/off flag (> 0), so its routes stay valid.
+# One factor per carrier = target total / Step 2A total. Each OD keeps its
+# current share of that carrier's total; no OD is added or removed.
+CBD_DEMAND_BASIS = {
+    "label": "WARD_PARCEL_V2_L4_WITHIN_3_WARDS",
+    "source": "docs/wardparcelreasoning.md v2, Level 4 daily table, within-3 /day",
+    # Full 156-OD CBD totals printed by Step 2A (retained_parcels column).
+    "step2a_full_scope_daily_totals": {
+        "YAMATO": 415_253.436100,
+        "SAGAWA": 227_226.322835,
+        "JPPOST": 195_793.938480,
+    },
+    # Level 4 within-3-ward parcels/day per carrier.
+    "target_daily_totals": {
+        "YAMATO": 4_807.0,
+        "SAGAWA": 2_672.0,
+        "JPPOST": 2_275.0,
     },
 }
 
@@ -890,6 +913,34 @@ def s3_file_hash(path):
     return digest.hexdigest()
 
 
+def s3_apply_demand_basis(od, *, full_scope):
+    # Scale each carrier column by one factor (CBD_DEMAND_BASIS target / Step 2A total).
+    # OD shares, OD membership and zero/positive status stay exactly as Step 2 saw them.
+    od = od.copy()
+    carriers = {}
+    for carrier, spec in ACTIVE_CARRIERS.items():
+        column = spec["demand_column"]
+        recorded = float(CBD_DEMAND_BASIS["step2a_full_scope_daily_totals"][carrier])
+        target = float(CBD_DEMAND_BASIS["target_daily_totals"][carrier])
+        s3_require(recorded > 0 and target > 0, f"{carrier}: demand basis totals must be positive")
+        values = pd.to_numeric(od[column], errors="raise").astype(float)
+        before = float(values.sum())
+        if full_scope:
+            # The factor is only valid for the OD totals it was built from.
+            s3_require(np.isclose(before, recorded, rtol=1e-6, atol=1e-3),
+                       f"{carrier}: CBD demand is {before:,.3f}/day but CBD_DEMAND_BASIS expects {recorded:,.3f}/day. "
+                       "Update step2a_full_scope_daily_totals before running Step 3.")
+        factor = target / recorded
+        od[column] = values * factor
+        after = float(od[column].sum())
+        carriers[carrier] = {"demand_column": column, "step2a_daily_total": recorded, "target_daily_total": target,
+                             "scale_factor": factor, "input_daily_sum": before, "scaled_daily_sum": after}
+        print(f"[DEMAND BASIS] {carrier}: {before:,.1f} -> {after:,.1f} parcels/day (x {factor:.7f})", flush=True)
+    record = {"label": CBD_DEMAND_BASIS["label"], "source": CBD_DEMAND_BASIS["source"],
+              "full_scope": bool(full_scope), "carriers": carriers}
+    return od, record
+
+
 def s3_load_cbd(manifest_path, *, historical=False):
     import geopandas as gpd
     import unicodedata
@@ -977,6 +1028,8 @@ def s3_load_cbd(manifest_path, *, historical=False):
     for spec in ACTIVE_CARRIERS.values():
         demand = pd.to_numeric(od[spec["demand_column"]], errors="coerce")
         s3_require(np.isfinite(demand).all() and demand.ge(0).all(), "Invalid carrier demand")
+    # Replace the inherited CBD totals with the Level 4 within-3-ward totals.
+    od, demand_basis = s3_apply_demand_basis(od, full_scope=full_expected)
     for kind, table, key, expected in ((CONVENTIONAL_ROUTE_TYPE, tables["road_coverage"], "road_release_id", len(OP_ROAD_PERIODS)),
                                       (MULTIMODAL_ROUTE_TYPE, tables["pt_coverage"], "routing_window_id", 20)):
         s3_require(len(table) == len(od)*expected and not table.duplicated(["od_id", key]).any()
@@ -992,7 +1045,9 @@ def s3_load_cbd(manifest_path, *, historical=False):
     contract = {"step2m_run_signature": data["step2m_run_signature"], "cbd_scope_signature": data["cbd_scope_signature"],
                 "manifest_sha256": s3_file_hash(manifest_path), "completion_sha256": s3_file_hash(complete_path),
                 "boundary_sha256": scope["boundary_sha256"], "files": files,
-                "demand_policy": "INHERITED_CBD_OD_VALUES; TWENTY_COMMON_READY_TIME_COHORTS; NO_REDISTRIBUTION"}
+                "demand_policy": ("INHERITED_CBD_OD_SHARES; CARRIER_TOTALS_FROM_" + CBD_DEMAND_BASIS["label"]
+                                  + "; TWENTY_COMMON_READY_TIME_COHORTS; NO_REDISTRIBUTION"),
+                "demand_basis": demand_basis}
     contract["operating_road_api"] = contract_api
     S3_CONTEXT.clear(); S3_CONTEXT.update(manifest=data, input_contract=contract, search_counts=defaultdict(int))
     tables.update(od=od, physical_nodes=data["physical_logistics_nodes"].copy(), endpoint_mapping=data["endpoint_facility_mapping"].copy(),
@@ -1300,6 +1355,34 @@ def s3_archive_old_input_run(saved):
     return None
 
 
+def s3_archive_old_demand_run(saved):
+    # A pool built on a different parcel-demand basis (same 2M routes) can never resume.
+    # Move it aside (rename, nothing deleted) so this pool is built fresh.
+    if saved is None:
+        return saved
+    old_basis = saved['policy'].get('inputs', {}).get('demand_basis')
+    new_basis = S3_CONTEXT['input_contract'].get('demand_basis')
+    if s3_json_hash(old_basis) == s3_json_hash(new_basis):
+        return saved  # Same demand basis: keep the normal resume/mismatch checks.
+    root = Path(OUT_ROOT_DIR).resolve()
+    source = Path(RUN_OUT_DIR)
+    old_label = (old_basis or {}).get('label', 'INHERITED_STEP2A_DEMAND')
+    archive = root / 'OldDemandRuns' / old_label / saved['run_signature'] / RUN_MODE_LABEL
+    if source.is_symlink() or not source.resolve().is_relative_to(root):
+        raise RuntimeError('Unexpected Step 3 folder location; no files were moved.')
+    if archive.exists():
+        raise RuntimeError(f'Old-demand archive already exists: {archive}. No files were moved.')
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    source.rename(archive)  # Same Drive folder tree: a rename, not a copy or delete.
+    certificate = Path(OUT_FULL_PRODUCTION_CERTIFICATION)
+    if RUN_FULL_PRODUCTION and certificate.is_file():
+        # Step 4 reads this root-level certificate; keep the old one with its archived pool.
+        certificate.rename(archive.parent / certificate.name)
+    print(f'[OLD DEMAND POOL ARCHIVED] {old_label} -> {archive}', flush=True)
+    print(f'[NEW POOL] Building fresh in {source} on {new_basis["label"]}', flush=True)
+    return None
+
+
 def s3_restore_frozen_ranker(saved):
     if saved is None or not STEP3_USE_RL4CO:
         return None
@@ -1358,6 +1441,7 @@ def s3_ranker_for_current_run(active_manifest):
     saved = s3_saved_contract()
     saved = s3_archive_known_legacy_run(saved)
     saved = s3_archive_old_input_run(saved)  # Old-OD pool: move aside, build fresh.
+    saved = s3_archive_old_demand_run(saved)  # Old demand basis: move aside, build fresh.
     restored = s3_restore_frozen_ranker(saved)
     if restored is not None:
         return restored
