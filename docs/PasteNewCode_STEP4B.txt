@@ -1,4 +1,4 @@
-# STEP 4B - full cell copied from docs/RevRL4COCODE.txt, lines 65595-65907.
+# STEP 4B - full cell copied from docs/RevRL4COCODE.txt, lines 65679-66061.
 # Replace the whole 'STEP 4B' cell in Colab with this code.
 
 # Step4B. Resume this stage from verified Drive inputs.
@@ -57,8 +57,78 @@ ji4 = {v: i for i, v in enumerate(journeys4.journey_id)}
 ci4 = {v: i for i, v in enumerate(coh4.cohort_id)}
 cohort_idx4 = journeys4.cohort_id.map(ci4).to_numpy(dtype=int)
 unrounded_demand4 = coh4.cohort_quantity.to_numpy(dtype=float)
-demand4 = np.floor(unrounded_demand4 + 0.5).astype(np.int64)
-coh4.assign(whole_parcels=demand4).to_parquet(output4 / "rounded_cohorts.parquet", index=False)
+
+# Whole-parcel demand. Rounding each batch on its own fails at about 1 parcel per
+# batch (0.45 -> 0 on all 20 batches loses the OD), so round in three steps:
+#   1) Carrier total = its summed batch sizes, rounded half-up. In a full run this is
+#      exactly the Step 3 demand basis (4,807 / 2,672 / 2,275).
+#   2) Largest remainder: each OD-carrier pair gets its daily demand rounded down; the
+#      parcels still missing go one each to the pairs with the largest leftover
+#      (ties: larger daily demand, then lower pair ID).
+#   3) Each pair's parcels are spread over its release times: n // 20 per batch, and
+#      the n % 20 extra parcels at evenly spaced release times.
+# Every batch ends at its Step 3 size rounded down or up.
+DEMAND_ROUNDING4 = "CARRIER_EXACT_LARGEST_REMAINDER_EVEN_RELEASE_V1"
+ROUNDING_EPS4 = 1e-9
+
+def whole_parcel_demand4(quantity, cohorts):
+    quantity = np.asarray(quantity, dtype=float)
+    require4(len(quantity) == len(cohorts) and np.isfinite(quantity).all() and (quantity >= 0).all(),
+             "Batch demand must be finite and non-negative.")
+    frame = pd.DataFrame({
+        "row": np.arange(len(cohorts)),
+        "carrier": cohorts.parcel_carrier_code.astype(str).to_numpy(),
+        "pair": cohorts.od_company_group_id.astype(str).to_numpy(),
+        "release": pd.to_datetime(cohorts.release_time).to_numpy(),
+        "q": quantity,
+    })
+    # Step 1 and 2: whole parcels per OD-carrier pair, exact per carrier.
+    pairs = frame.groupby(["carrier", "pair"], sort=True).q.sum().rename("daily").reset_index()
+    floor = np.floor(pairs.daily.to_numpy() + ROUNDING_EPS4)
+    pairs["left"] = np.clip(pairs.daily.to_numpy() - floor, 0, None)
+    pairs["whole"] = floor.astype(np.int64)
+    totals = {}
+    for carrier, block in pairs.groupby("carrier", sort=True):
+        target = int(np.floor(block.daily.sum() + 0.5 + ROUNDING_EPS4))
+        missing = target - int(block.whole.sum())
+        require4(0 <= missing <= int((block.left > ROUNDING_EPS4).sum()),
+                 f"{carrier}: largest-remainder rounding cannot reach {target:,} parcels.")
+        ranked = block.sort_values(["left", "daily", "pair"], ascending=[False, False, True], kind="stable")
+        pairs.loc[ranked.index[:missing], "whole"] += 1
+        totals[carrier] = target
+    # Step 3: spread each pair's parcels evenly over its release times.
+    whole = np.zeros(len(frame), dtype=np.int64)
+    pair_whole = np.zeros(len(frame), dtype=np.int64)
+    lookup = dict(zip(zip(pairs.carrier, pairs.pair), pairs.whole))
+    for key, block in frame.groupby(["carrier", "pair"], sort=True):
+        rows = block.sort_values(["release", "row"], kind="stable").row.to_numpy()
+        n, slots = int(lookup[key]), len(rows)
+        counts = np.full(slots, n // slots, dtype=np.int64)
+        extra = n % slots
+        if extra:
+            counts[((np.arange(extra) + 0.5) * slots / extra).astype(np.int64)] += 1
+        whole[rows] = counts
+        pair_whole[rows] = n
+    # Checks: pairs, carriers and every batch.
+    check = frame.assign(whole=whole).groupby(["carrier", "pair"], sort=True).whole.sum()
+    require4(check.to_numpy().tolist() == pairs.whole.to_numpy().tolist(), "A pair's batches do not add up to its whole parcels.")
+    by_carrier = frame.assign(whole=whole).groupby("carrier").whole.sum()
+    require4({c: int(v) for c, v in by_carrier.items()} == totals, "A carrier's batches do not add up to its total.")
+    require4(((whole >= np.floor(quantity + ROUNDING_EPS4)) & (whole <= np.ceil(quantity - ROUNDING_EPS4))).all(),
+             "A batch moved by a full parcel or more.")
+    return whole, pair_whole, totals
+
+demand4, pair_whole_parcels4, carrier_totals4 = whole_parcel_demand4(unrounded_demand4, coh4)
+if MODE4 == "full":
+    # A full run must carry exactly the per-carrier totals Step 3 recorded.
+    basis4 = manifest4.get("input_contract", {}).get("demand_basis")
+    require4(basis4 is not None, "This Step 3 pool has no demand basis. Run the updated Step 3 first.")
+    expected4 = {c: int(round(v["target_daily_total"])) for c, v in basis4["carriers"].items()}
+    require4(carrier_totals4 == expected4,
+             f"Whole-parcel totals {carrier_totals4} differ from the Step 3 demand basis {expected4}.")
+coh4.assign(whole_parcels=demand4, pair_whole_parcels=pair_whole_parcels4).to_parquet(
+    output4 / "rounded_cohorts.parquet", index=False)
+print(f"Whole-parcel demand: {carrier_totals4} = {int(demand4.sum()):,} parcels/day ({DEMAND_ROUNDING4})", flush=True)
 total4 = demand4.sum()
 require4(total4 > 0, "The selected cohorts have no positive demand.")
 same4 = journeys4.same_day_delivered.to_numpy(dtype=bool)
