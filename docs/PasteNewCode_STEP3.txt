@@ -1,4 +1,4 @@
-# STEP3 - full cell copied from docs/RevRL4COCODE.txt, lines 57399-64497.
+# STEP3 - full cell copied from docs/RevRL4COCODE.txt, lines 57399-64504.
 # Replace the whole STEP3 cell in Colab with this code.
 
 # Step 3. Rebuild each beam ranking against each independently certified Step 2 pool.
@@ -455,11 +455,12 @@ ACTIVE_CARRIERS = {
 CBD_DEMAND_BASIS = {
     "label": "WARD_PARCEL_V2_L4_WITHIN_3_WARDS",
     "source": "docs/wardparcelreasoning.md v2, Level 4 daily table, within-3 /day",
-    # Full 156-OD CBD totals printed by Step 2A (retained_parcels column).
+    # Full 156-OD CBD totals in the current Step 2M pool (researchbaseidea.md P0:
+    # 1,001,935/day; Yamato 496,326 confirmed by the Step 3 run on 2026-12-14).
     "step2a_full_scope_daily_totals": {
-        "YAMATO": 415_253.436100,
-        "SAGAWA": 227_226.322835,
-        "JPPOST": 195_793.938480,
+        "YAMATO": 496_326.0,
+        "SAGAWA": 271_589.0,
+        "JPPOST": 234_020.0,
     },
     # Level 4 within-3-ward parcels/day per carrier.
     "target_daily_totals": {
@@ -917,6 +918,17 @@ def s3_apply_demand_basis(od, *, full_scope):
     # Scale each carrier column by one factor (CBD_DEMAND_BASIS target / Step 2A total).
     # OD shares, OD membership and zero/positive status stay exactly as Step 2 saw them.
     od = od.copy()
+    if full_scope:
+        # The factors are only valid for the OD totals they were built from.
+        # Check every carrier first so one error lists all three totals.
+        mismatches = []
+        for carrier, spec in ACTIVE_CARRIERS.items():
+            actual = float(pd.to_numeric(od[spec["demand_column"]], errors="raise").sum())
+            recorded = float(CBD_DEMAND_BASIS["step2a_full_scope_daily_totals"][carrier])
+            if not np.isclose(actual, recorded, rtol=1e-6, atol=1e-3):
+                mismatches.append(f"{carrier} is {actual:,.3f}/day (expected {recorded:,.3f})")
+        s3_require(not mismatches, "CBD demand totals differ from CBD_DEMAND_BASIS: " + "; ".join(mismatches)
+                   + ". Update step2a_full_scope_daily_totals before running Step 3. No files were changed.")
     carriers = {}
     for carrier, spec in ACTIVE_CARRIERS.items():
         column = spec["demand_column"]
@@ -925,11 +937,6 @@ def s3_apply_demand_basis(od, *, full_scope):
         s3_require(recorded > 0 and target > 0, f"{carrier}: demand basis totals must be positive")
         values = pd.to_numeric(od[column], errors="raise").astype(float)
         before = float(values.sum())
-        if full_scope:
-            # The factor is only valid for the OD totals it was built from.
-            s3_require(np.isclose(before, recorded, rtol=1e-6, atol=1e-3),
-                       f"{carrier}: CBD demand is {before:,.3f}/day but CBD_DEMAND_BASIS expects {recorded:,.3f}/day. "
-                       "Update step2a_full_scope_daily_totals before running Step 3.")
         factor = target / recorded
         od[column] = values * factor
         after = float(od[column].sum())
