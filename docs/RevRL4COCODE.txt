@@ -58750,31 +58750,24 @@ def s3_archive_old_input_run(saved):
     return None
 
 
-def s3_archive_old_demand_run(saved):
+def s3_delete_old_demand_run(saved):
     # A pool built on a different parcel-demand basis (same 2M routes) can never resume.
-    # Move it aside (rename, nothing deleted) so this pool is built fresh.
+    # Delete it so this pool is built fresh. Runs once: after the first new run
+    # the saved basis matches and normal resume applies.
     if saved is None:
         return saved
     old_basis = saved['policy'].get('inputs', {}).get('demand_basis')
     new_basis = S3_CONTEXT['input_contract'].get('demand_basis')
     if s3_json_hash(old_basis) == s3_json_hash(new_basis):
         return saved  # Same demand basis: keep the normal resume/mismatch checks.
-    root = Path(OUT_ROOT_DIR).resolve()
-    source = Path(RUN_OUT_DIR)
     old_label = (old_basis or {}).get('label', 'INHERITED_STEP2A_DEMAND')
-    archive = root / 'OldDemandRuns' / old_label / saved['run_signature'] / RUN_MODE_LABEL
-    if source.is_symlink() or not source.resolve().is_relative_to(root):
-        raise RuntimeError('Unexpected Step 3 folder location; no files were moved.')
-    if archive.exists():
-        raise RuntimeError(f'Old-demand archive already exists: {archive}. No files were moved.')
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    source.rename(archive)  # Same Drive folder tree: a rename, not a copy or delete.
-    certificate = Path(OUT_FULL_PRODUCTION_CERTIFICATION)
-    if RUN_FULL_PRODUCTION and certificate.is_file():
-        # Step 4 reads this root-level certificate; keep the old one with its archived pool.
-        certificate.rename(archive.parent / certificate.name)
-    print(f'[OLD DEMAND POOL ARCHIVED] {old_label} -> {archive}', flush=True)
-    print(f'[NEW POOL] Building fresh in {source} on {new_basis["label"]}', flush=True)
+    if Path(RUN_OUT_DIR).is_symlink():
+        raise RuntimeError('Unexpected Step 3 folder location; no files were deleted.')
+    # remove_outputs() deletes only this pool's TEST or PRODUCTION folder and,
+    # in PRODUCTION, this pool's root-level certificate that Step 4 reads.
+    remove_outputs()
+    print(f'[OLD DEMAND POOL DELETED] {old_label} run {saved["run_signature"][:16]}: {RUN_OUT_DIR}', flush=True)
+    print(f'[NEW POOL] Building fresh in {RUN_OUT_DIR} on {new_basis["label"]}', flush=True)
     return None
 
 
@@ -58836,7 +58829,7 @@ def s3_ranker_for_current_run(active_manifest):
     saved = s3_saved_contract()
     saved = s3_archive_known_legacy_run(saved)
     saved = s3_archive_old_input_run(saved)  # Old-OD pool: move aside, build fresh.
-    saved = s3_archive_old_demand_run(saved)  # Old demand basis: move aside, build fresh.
+    saved = s3_delete_old_demand_run(saved)  # Old demand basis: delete, build fresh.
     restored = s3_restore_frozen_ranker(saved)
     if restored is not None:
         return restored
