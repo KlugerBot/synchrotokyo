@@ -41,9 +41,9 @@ The previous methodology had two flaws that inflated demand:
 | L0 | National (truck, top-3) | 4,835,770,000 |
 | L1 | Tokyo-origin (α = 16.55%, employee basis) | 800,500,000 |
 | L2 | Stays in Tokyo (× r = 0.2374) | 190,040,000 |
-| L4a | 3-ward → 23-ward (origin in 3 wards) | 29,288,000 |
-| L4b | 23-ward → 3-ward (dest in 3 wards) | 29,288,000 |
-| L4c | Within 3 wards only | 4,514,000 |
+| L4a | 3-ward → 23-ward (origin in 3 wards) | 26,011,000 |
+| L4b | 23-ward → 3-ward (dest in 3 wards) | 26,011,000 |
+| L4c | Within 3 wards only | 3,560,000 |
 
 All per-level, per-company numbers (annual + daily) and the logic/sources are below.
 
@@ -180,33 +180,49 @@ w_i = β · (employees_i / employees_23ward) + (1 − β) · (population_i / pop
 β = business share of parcel endpoints (0 ≤ β ≤ 1); β=1 → employment-only, β=0 →
 population-only.
 
-### How β was determined (triangulation argument)
+### How β was determined (AOV-anchored calculation)
 
-No single Japanese statistic publishes the 宅配便 business-vs-household **count** split,
-so β is triangulated from three independent government signals, deliberately **avoiding
-the EC-yen trap** (BtoB-EC ¥514兆 is mostly non-parcel bulk/EDI/digital — it must not
-enter a count ratio).
+No Japanese statistic publishes the 宅配便 business-vs-household **count** split
+directly (checked: 物流センサス has no household dimension; METI EC is value-only;
+carrier IR and academic/think-tank sources give no count split). So β is derived from
+two hard anchors plus one sourced industry benchmark, deliberately **avoiding the
+EC-yen trap** (BtoB-EC ¥514兆 is mostly non-parcel bulk/EDI/digital and is never used).
 
-1. **Consumer-EC composition (METI FY2024).** Within parcel-generating consumer EC:
-   `CtoC / (BtoC物販 + CtoC) = 2.53兆 / (15.22兆 + 2.53兆) = 14.3%`.
-   For consumer goods, value≈count (small, ~one-parcel orders; no bulk distortion), so
-   this split is a fair proxy for the consumer slice. Crucially, B2C parcels have a
-   **household endpoint** despite a business origin, so only true B2B counts on the
-   business-endpoint side.
-2. **Re-delivery statistics (MLIT).** Re-delivery (~8–11%) is measured precisely
-   because parcels go to *homes*; a business-heavy network would not have a re-delivery
-   problem. Its scale shows home delivery dominates.
-3. **6th 東京都市圏物資流動調査 (2023–24).** 33% of logistics facilities handle
-   individual-home (個人宅) delivery — an independent signal that consumer delivery is a
-   large structural block.
+The logic: a parcel counts as a **business endpoint only if it is B2B**. A B2C parcel
+has a business origin but a **household endpoint**, and C2C is household on both ends.
+So `β = B2B share = 1 − c`, where `c` = consumer (B2C + C2C) share of all parcels.
 
-These converge on **consumer-bound parcels ≈ 65–70%** of 宅配便 (the logistics-literature
-consensus, here corroborated rather than asserted). Therefore:
+**Step 1 — Consumer EC value (hard anchor, METI FY2024):**
 ```
-β = business-endpoint share = 1 − consumer share ≈ 0.30 – 0.35
+consumer EC = BtoC物販 + CtoC = ¥15.2194兆 + ¥2.5269兆 = ¥17.7463兆
 ```
-**β = 0.32 (central), sensitivity band 0.30–0.35.** Stated honestly as a *triangulated
-estimate*, not a directly measured count.
+(The C2C share within this block is 2.5269 / 17.7463 = 14.2%.)
+
+**Step 2 — Convert value to parcel count using an average order value (AOV):**
+```
+AOV = ¥5,000   (Amazon Japan AOV range ¥5,000–¥9,000; lowest value chosen)
+consumer parcels = ¥17.7463兆 ÷ ¥5,000 = 3.549 billion
+```
+Each consumer EC order ≈ one parcel; using an AOV matched to physical-goods
+marketplaces avoids the inflated blended-category AOV (e.g. CEIC's all-category
+US$71.95 ≈ ¥11,000, which wrongly includes non-parcel travel/tickets/finance).
+
+**Step 3 — Consumer share of all parcels (`c`) and β:**
+```
+total truck parcels (MLIT FY2025, top-3) = 4.836 billion
+c = 3.549B ÷ 4.836B = 0.734
+β = 1 − c = 0.266   (≈ 0.27)
+```
+Sanity: consumer parcels are 73% of the total (≤100% ✓), and β ≈ 0.27 is consistent
+with the independent signals that parcels are consumer-dominated (home-delivery
+re-delivery problem; EC-driven growth; 33% of logistics facilities doing 個人宅
+delivery in the 6th 物資流動調査).
+
+**β = 0.266 (≈ 0.27).** Choosing the **lowest** AOV (¥5,000) gives the **highest**
+consumer count and therefore the **lowest** β (most consumer-weighted); using the top
+of the range (¥9,000) would give c ≈ 0.41, β ≈ 0.59 — so report β as AOV-sensitive.
+**Caveat:** the AOV is an industry/agency benchmark (launovajapan.com), not a
+government statistic; the two anchors (EC value, parcel total) are official.
 
 ### Ward figures
 
@@ -230,26 +246,31 @@ Population — 住民基本台帳 (令和5年1月1日):
 | 3-ward total | 501,200 | **5.19%** |
 | 23-ward total | 9,650,000 | 100% |
 
-**Blended 3-ward weight (β = 0.32):**
+**Blended 3-ward weight (β = 0.266):**
 ```
-w3 = 0.32 × 0.3712 + 0.68 × 0.0519 = 0.1541  (15.41%)
+w3 = 0.266 × 0.3712 + 0.734 × 0.0519 = 0.1369  (13.69%)
 ```
 Sits between the office-only (37.12%) and resident-only (5.19%) extremes — the point of
 using both drivers.
 
 **References.**
-- β corroboration (values only, not the ratio): METI 令和6年度 電子商取引に関する市場調査
+- β anchor 1 — consumer EC value: METI 令和6年度 電子商取引に関する市場調査
   (**data year: 2024 / 令和6年度; published 2025-08-26**).
   - Link (press): https://www.meti.go.jp/press/2025/08/20250826005/20250826005.html
   - Link (report PDF): https://www.meti.go.jp/policy/it_policy/statistics/outlook/250826_houkokusho.pdf
-  - Keywords: **「BtoC-EC 物販系 15兆2,194億」「CtoC-EC 2兆5,269億」「BtoB-EC 514兆4,069億」**.
-- Re-delivery: MLIT 宅配便の再配達率サンプル調査 (**latest sample: FY2025 / 令和7年, ~8.3–8.4%**).
-  - Link: https://www.mlit.go.jp/seisakutokatsu/freight/re_delivery_research.html
-  - Keywords: **「再配達率 約8%」**.
-- 33% facility share: 第6回 東京都市圏物資流動調査 中間報告 (**survey 2023–24 / 令和5–6年度;
-  interim published 2025-10-24**).
-  - Link: https://www.metro.tokyo.lg.jp/information/press/2025/10/2025102404
-  - Keywords: **「個人宅」「配送」「物流施設」「33%」**.
+  - Keywords: **「BtoC-EC 物販系 15兆2,194億」「CtoC-EC 2兆5,269億」** (do NOT use BtoB-EC
+    514兆4,069億 in the count ratio — value only, non-parcel).
+- β anchor 2 — total parcels: MLIT 令和7年度 宅配便・メール便取扱実績 (**FY2025**) — same
+  source as Level 0 (4.836B top-3 truck). Link:
+  https://www.mlit.go.jp/report/press/jidosha04_hh_000341.html
+- β input 3 — average order value (AOV = ¥5,000, lowest of ¥5,000–¥9,000 Amazon Japan
+  range): LAUNOVA Japan, "Rakuten vs Amazon Japan" (**industry/agency benchmark, NOT a
+  government statistic**). Link: https://launovajapan.com/en/blog/rakuten-vs-amazon-japan/
+  Keywords: **「Amazon Japan ... average order value ¥5,000–¥9,000」**.
+- β corroboration (direction only, consumer-dominant): MLIT 宅配便の再配達率サンプル調査
+  (FY2025, ~8.3–8.4%) https://www.mlit.go.jp/seisakutokatsu/freight/re_delivery_research.html ;
+  第6回 東京都市圏物資流動調査 中間報告 (2023–24, 33% facilities do 個人宅 delivery)
+  https://www.metro.tokyo.lg.jp/information/press/2025/10/2025102404 .
 - Ward employment: 令和3年経済センサス‐活動調査 (区市町村別) (**survey year: 2021**).
   - Link (e-Stat): https://www.e-stat.go.jp/stat-search/files?tstat=000001145590
   - Link (港区 confirm, 41,220事業所 / 1,134,499人): https://www.city.minato.tokyo.jp/toukeichousa/kuse/toke/jigyosho/r3jugyosha.html
@@ -283,23 +304,23 @@ turn Flow 3 from an estimate into a measured value.
 - Link (e-Stat 東京都市圏物資流動調査): https://www.e-stat.go.jp/stat-search?page=1&survey=1&toukei=00600520
 - Keywords: **「区市町村間」「OD」「発着」「中央区」「港区」「千代田区」**.
 
-**Numbers** (α = 16.55% employee basis, r = 0.2374, β = 0.32, w3 = 15.41%):
+**Numbers** (α = 16.55% employee basis, r = 0.2374, β = 0.266, w3 = 13.69%):
 
 | Carrier | P2 (L2) /yr | 3→23 /yr | 23→3 /yr | within-3 /yr |
 |---|---|---|---|---|
-| Yamato | 93,660,000 | 14,434,000 | 14,434,000 | 2,224,000 |
-| Sagawa | 52,050,000 | 8,022,000 | 8,022,000 | 1,236,000 |
-| JP Post | 44,330,000 | 6,832,000 | 6,832,000 | 1,053,000 |
-| **Total** | **190,040,000** | **29,288,000** | **29,288,000** | **4,514,000** |
+| Yamato | 93,660,000 | 12,819,000 | 12,819,000 | 1,755,000 |
+| Sagawa | 52,050,000 | 7,124,000 | 7,124,000 | 975,000 |
+| JP Post | 44,330,000 | 6,068,000 | 6,068,000 | 830,000 |
+| **Total** | **190,040,000** | **26,011,000** | **26,011,000** | **3,560,000** |
 
 **Daily** (÷365):
 
 | Carrier | P2 /day | 3→23 /day | 23→3 /day | within-3 /day |
 |---|---|---|---|---|
-| Yamato | 256,602 | 39,546 | 39,546 | 6,095 |
-| Sagawa | 142,606 | 21,977 | 21,977 | 3,387 |
-| JP Post | 121,452 | 18,717 | 18,717 | 2,885 |
-| **Total** | **520,660** | **80,241** | **80,241** | **12,366** |
+| Yamato | 256,602 | 35,121 | 35,121 | 4,807 |
+| Sagawa | 142,606 | 19,519 | 19,519 | 2,672 |
+| JP Post | 121,452 | 16,623 | 16,623 | 2,275 |
+| **Total** | **520,660** | **71,263** | **71,263** | **9,754** |
 
 ---
 
@@ -311,8 +332,10 @@ turn Flow 3 from an estimate into a measured value.
 | `α` = 16.55% (Tokyo origin share, employee basis) | Hard data | 2021 経済センサス |
 | **`r` = 0.2374** | **Measured** | 2021 物流センサス, `docs/1. EStat ... FY2021.xlsx`, 宅配便等混載 |
 | Ward employment & population | Hard data | 2021 経済センサス; 2023 住基 |
-| **β = 0.32 (0.30–0.35)** | Triangulated estimate | METI EC + MLIT re-delivery + 6th 物資流動調査 |
+| **β = 0.266** | AOV-anchored calc (2 official anchors + 1 industry AOV) | METI EC value + MLIT parcel total + LAUNOVA AOV ¥5,000 |
 
-`r` is now measured from the attached Excel. β remains a bounded triangulated estimate
-because no public source gives a count-based business-vs-household parcel split; it is
-run as a sensitivity band (0.30–0.35) so no conclusion depends on the point value.
+`r` is measured from the attached Excel. β is computed as `1 − c`, where c = consumer
+parcel share = (consumer EC value ÷ AOV) ÷ total parcels. The two value/count anchors
+are official (METI, MLIT); the AOV (¥5,000) is a sourced industry benchmark, so β is
+AOV-sensitive — ¥5,000 gives β≈0.27 (consumer-heavy end), ¥9,000 gives β≈0.59. No public
+source gives the parcel endpoint split directly.
