@@ -339,3 +339,54 @@ parcel share = (consumer EC value ÷ AOV) ÷ total parcels. The two value/count 
 are official (METI, MLIT); the AOV (¥5,000) is a sourced industry benchmark, so β is
 AOV-sensitive — ¥5,000 gives β≈0.27 (consumer-heavy end), ¥9,000 gives β≈0.59. No public
 source gives the parcel endpoint split directly.
+
+---
+
+## TODO — Sensitivity analysis (run AFTER the principal calculation is finalized)
+
+The principal numbers above use a single point value for each **generated/assumed
+ratio**. The hard-data inputs (L0 counts, α employee census, ward employment/population)
+do **not** need sensitivity testing. The three ratios below are derived or assumed and
+should each be swept once the principal calculation is locked, to show the result range
+and identify which ratio the conclusions are most sensitive to.
+
+### 1. β — business-endpoint share (highest-leverage parameter)
+Driven entirely by the assumed AOV. This is the single most influential assumption in
+the chain. Sweep the Amazon Japan AOV range (¥5,000–¥9,000):
+
+| AOV | c (consumer share) | β | w3 (3-ward weight) |
+|---|---|---|---|
+| ¥5,000 (principal) | 0.734 | 0.266 | 13.69% |
+| ¥7,000 | 0.524 | 0.476 | 20.38% |
+| ¥9,000 | 0.408 | 0.592 | 24.10% |
+
+→ Re-run Level 4 flows at each row; report the within-3-ward flow as a range.
+
+### 2. r — intra-Tokyo retention (freight-proxy uncertainty)
+Measured, but it is a tonnage proxy for parcels. Sweep the three measured variants from
+the same 物流センサス file:
+
+| r | basis |
+|---|---|
+| 0.2374 (principal) | 宅配便等混載 (parcel mode) |
+| 0.5772 | all-truck 小計 |
+| 0.5782 | all-mode 合計 |
+
+→ Shows how much L2 (and everything below) moves if the parcel-mode proxy is replaced
+by a broader freight basis. (Upper bound: 0.64, 6th 物資流動調査.)
+
+### 3. α — Tokyo origin share (basis choice)
+| α | basis |
+|---|---|
+| 16.55% (principal) | employee share |
+| 12.18% | establishment share (lower reference) |
+
+→ Scales L1 and everything below linearly.
+
+### Also to do later (replaces an approximation with measured data)
+- **Within-3-ward flow (Level 4, Flow 3):** currently `P2 × w3 × w3` (gravity
+  approximation). Replace with the measured 中央区・港区・千代田区 self-cells from the
+  第6回 東京都市圏物資流動調査 区市町村間OD表 when extracted (see Level 4 source note).
+
+**Reminder:** do these sweeps only after the principal L0→L4 figures are confirmed, so
+the baseline is fixed before varying parameters.
