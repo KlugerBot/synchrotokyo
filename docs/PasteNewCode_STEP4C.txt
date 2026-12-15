@@ -1,4 +1,4 @@
-# STEP 4C - full cell copied from docs/RevRL4COCODE.txt, lines 66073-66635.
+# STEP 4C - full cell copied from docs/RevRL4COCODE.txt, lines 66396-66958.
 # Replace the whole 'STEP 4C' cell in Colab with this code.
 
 # Step4C. Resume this stage from verified Drive inputs.

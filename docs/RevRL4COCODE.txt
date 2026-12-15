@@ -8453,7 +8453,8 @@ if not all(name in globals() for name in (
 for _screening_arm in SCREENING_ARMS:
     select_screening_arm(_screening_arm)
     _tokyo_cbd_run_block('Step 2B.0 · Train road and transit request rankers', '''# STEP 2B.0 — TRAIN ROAD AND PT REQUEST RANKERS
-# Run after 2A. Historical production screening results are read-only.
+# Run after 2A. The Baseline arm runs first; its results train the RL4CO road ranker.
+# Nothing is read from the old 4. Output Data folder.
 
 from pathlib import Path
 import importlib.metadata
@@ -8709,7 +8710,24 @@ def step2_road_request_order(eligible, od_batch, policy):
     return ranked
 
 
-if STEP2_USE_RL4CO:
+# ---------------------------------------------------------------------------
+# REQUEST RANKERS: TRAINED ON THIS RUN'S BASELINE ARM (shared by Step 2B and 2C)
+# The Baseline arm screens requests in the original order first. Its saved
+# results train the RL4CO rankers: road in Step 2B.0, PT in Step 2C before 2C.4.
+# Reward (relative time, per OD and departure group): the fastest feasible
+# request scores 1, a slower one scores fastest / own time, infeasible scores 0.
+# A saved ranker is reused only when it was trained on the same Baseline file.
+# ---------------------------------------------------------------------------
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+STEP2_RANKER_REWARD = "RELATIVE_TIME_V1"
+STEP2_RANKER_TAG = "STEP2_ATTENTION_POMO_V3_" + STEP2_RANKER_REWARD
+
+if "PilotDecisionEnv" in globals():
 
     class Step2RequestReplayEnv(PilotDecisionEnv):
         """Train on evaluated requests. Unobserved routes have no replay reward."""
@@ -8734,136 +8752,213 @@ if STEP2_USE_RL4CO:
             weight = (self.budget + 1 - self.checks) / self.budget
             return float(self.rewards[choice]) * weight, self.checks >= self.budget or not self.remaining
 
-    def step2_load_replay(project_root, prep):
-        history = project_root / "4. Output Data"
-        road_path = history / "Step2DConventionalRoutes/Step2DARoadTravelTimeMatrix.pkl"
-        pt_path = history / "Step2GBDetailedItineraries/Step2GBDetailedItineraries.pkl"
-        for path in (road_path, pt_path):
-            if not path.is_file():
-                raise FileNotFoundError(f"Historical screening checkpoint required: {path}")
-        road, pt = pd.read_pickle(road_path), pd.read_pickle(pt_path)
-        if not (road.get("step2da_od_candidate_library_complete") and pt.get("step2gb_full_production_complete")):
-            raise ValueError("Use completed historical road and PT screening checkpoints.")
-        # The rankers learn from route features (facilities, road and PT network),
-        # not from parcel quantities. A new OD changes only demand_source_signature,
-        # so history is accepted when every other part of the CBD scope matches.
-        def scope_without_demand(scope):
-            return {key: value for key, value in scope.items() if key != "demand_source_signature"}
-        current_scope = prep.get("cbd_study_scope")
-        for manifest, label in ((road, "road"), (pt, "PT")):
-            if pd.Timestamp(manifest["service_date"]).date() != pd.Timestamp(prep["service_date"]).date():
-                raise ValueError(f"Historical {label} screening service date differs from Step 2A.")
-            if manifest["cbd_scope_signature"] == prep["cbd_scope_signature"]:
-                continue
-            saved_scope = manifest.get("cbd_study_scope")
-            if not isinstance(saved_scope, dict) or not isinstance(current_scope, dict):
-                raise ValueError(f"Historical {label} screening scope differs from Step 2A and has no scope details to compare.")
-            differs = sorted(key for key in set(saved_scope) | set(current_scope)
-                             if key != "demand_source_signature" and saved_scope.get(key) != current_scope.get(key))
-            if differs:
-                raise ValueError(f"Historical {label} screening scope differs from Step 2A in: {differs}")
-            print(f"[RL4CO] Historical {label} screening uses an older OD file; same wards, facilities and network. "
-                  "Training on its route features.", flush=True)
 
-        roads = pd.concat([pd.read_parquet(path) for path in road["step2da_evaluated_result_part_files"]], ignore_index=True)
-        unresolved = roads["missing_reason"].fillna("").astype(str).str.startswith("UNRESOLVED_")
-        roads = roads.loc[roads["r5_reachable"].notna() & ~unresolved].copy()
-        feasible = roads["r5_reachable"].eq(True)
-        minutes = pd.to_numeric(roads["road_travel_time_min"], errors="coerce")
-        if (feasible & (~np.isfinite(minutes) | minutes.lt(0))).any():
-            raise ValueError("A feasible historical road result has an invalid duration.")
-        roads["observed_reward"] = np.where(feasible, 1 + 1 / (1 + minutes.where(feasible, 0) / 30), 0)
+def step2_relative_time_reward(frame, group_keys, minutes, feasible):
+    """Fastest feasible request in its group = 1; slower = fastest / own; infeasible = 0."""
+    feasible = pd.Series(feasible, index=frame.index).fillna(False).astype(bool)
+    minutes = pd.to_numeric(pd.Series(minutes, index=frame.index), errors="coerce")
+    invalid = feasible & (minutes.isna() | minutes.lt(0) | ~np.isfinite(minutes.fillna(0)))
+    if invalid.any():
+        raise ValueError(f"{int(invalid.sum()):,} feasible screened requests have no valid travel time.")
+    own = minutes.where(feasible)
+    best = own.groupby([frame[key].astype(str) for key in group_keys]).transform("min")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        relative = np.where(own.gt(0), best / own, 1.0)
+    return np.where(feasible, relative, 0.0).astype(np.float32)
 
-        candidates = pd.concat([pd.read_parquet(pt[key]) for key in (
-            "step2ga_detail_candidates_parquet", "step2ga_screened_reserve_candidates_parquet",
-        )], ignore_index=True)
-        keys = ["od_id", "routing_window_id", "candidate_id"]
-        status = pd.read_parquet(pt["step2gb_request_status_parquet"])
-        status = status.loc[~status["request_status"].eq("STATIC_CARRIER_INELIGIBLE_RETAINED_FOR_AUDIT")]
-        transit = candidates.merge(status[keys + ["accepted_option_count"]], on=keys, validate="one_to_one")
-        transit["observed_reward"] = pd.to_numeric(transit["accepted_option_count"], errors="raise").clip(0, 3) / 3
-        return (roads, road_path), (transit, pt_path)
 
-    def step2_train_ranker(frame, kind, source_path, model_dir, pilot_ids, holdout_ids):
-        groups_by = ["od_id", "road_release_id" if kind == "road" else "routing_window_id"]
-        id_column = "physical_pair_id" if kind == "road" else "candidate_id"
-        old_order = (["screening_rank_score", "straight_line_distance_km_screening_only", id_column]
-                     if kind == "road" else ["step2ga_physical_rank_within_od_window", id_column])
-        if frame.duplicated(groups_by + [id_column]).any():
-            raise ValueError(f"Duplicate historical {kind} request identities.")
-        replay_od_ids = frame["od_id"].astype(str)
-        holdout = replay_od_ids.isin(holdout_ids)
-        train = frame.loc[~holdout].reset_index(drop=True)
-        validation = frame.loc[replay_od_ids.isin(validation_ids)].copy()
-        train = train.loc[~train.od_id.astype(str).isin(validation_ids)].reset_index(drop=True)
-        test = frame.loc[holdout if STEP2_TEST_FULL_RUN else replay_od_ids.isin(pilot_ids)].copy()
-        train_cap, val_cap, test_cap = ((224, 24, 12) if kind == "road" else (72, 16, 120))
-        test_keys = list(test.groupby(groups_by, sort=True).indices.values())[:test_cap]
-        test = test.iloc[np.concatenate(test_keys)] if test_keys else test.iloc[:0]
-        reward = train["observed_reward"].to_numpy(np.float32)
-        groups = [ids for ids in train.groupby(groups_by, sort=True).indices.values()
-                  if len(ids) > 1 and np.ptp(reward[ids]) > 0]
-        if not groups:
-            raise ValueError(f"Historical {kind} replay needs groups with differently rewarded requests.")
-        raw = step2_request_features(train, kind)
-        finite = [col[np.isfinite(col)] for col in raw.T]
-        center = np.array([np.median(col) if len(col) else 0 for col in finite], dtype=np.float32)
-        scale = np.array([max(np.std(col), 1e-5) if len(col) else 1 for col in finite], dtype=np.float32)
-        features = step2_normalize_features(raw, center, scale)
-        budget = STEP2_ROAD_REQUEST_BUDGET if kind == "road" else STEP2_PT_REQUEST_BUDGET
-        indices = np.random.default_rng(42).permutation(len(groups))[:train_cap]
-        instances = [(features[groups[i]], reward[groups[i]], budget) for i in indices]
+def step2_arm_file(arm, relative):
+    return (Path(STEP2_TEST_PROJECT_ROOT) / "0. TestRL4CO" /
+            f"Step2{step2_mode}-{arm}-AttentionRollout" / relative)
 
-        valid = [
-            (step2_normalize_features(step2_request_features(group, kind), center, scale),
-             group["observed_reward"].to_numpy(np.float32), budget)
-            for _, group in list(validation.groupby(groups_by, sort=True))[:val_cap]
-        ]
-        policy = pilot_train_attention(instances, Step2RequestReplayEnv,
-                                       epochs=PILOT_TRAIN_EPOCHS, validation=valid)
-        digest = pilot_policy_digest(policy, f"STEP2_ATTENTION_POMO_V2:{kind}", center, scale)
-        STEP2_REQUEST_RANKERS[kind] = {"policy": policy, "identity": digest, "center": center, "scale": scale}
-        rows = []
-        for key, group in test.groupby(groups_by, sort=True):
-            baseline = group.sort_values(old_order, kind="stable")
-            ranked = step2_rank_requests(baseline, kind)
-            rows.append(dict(zip(groups_by, key), observed_requests=len(group),
-                baseline_first_reward=float(baseline.iloc[0].observed_reward),
-                rl4co_first_reward=float(ranked.iloc[0].observed_reward)))
-        comparison = pd.DataFrame(rows, columns=groups_by + [
-            "observed_requests", "baseline_first_reward", "rl4co_first_reward",
-        ])
-        comparison.to_csv(model_dir / f"{kind}-heldout-observed-replay.csv", index=False)
-        torch.save({"identity": digest, "policy_state_dict": pilot_policy_state_dict(policy),
-                    "center": torch.from_numpy(center), "scale": torch.from_numpy(scale)}, model_dir / f"{kind}-ranker.pt")
-        report = {"kind": kind, "identity": digest, "historical_source": str(source_path),
-                  "training_groups_with_reward_contrast": len(groups), "training_groups_used": len(instances),
-                  "request_budget": budget, "validation_groups_used": len(valid), "validation_return": policy.validation_return,
-                  "heldout_replay_groups": len(comparison),
-                  "heldout_replay_groups_with_multiple_observations": int(comparison.observed_requests.gt(1).sum()),
-                  "scope": "Previously evaluated requests only. Unobserved outcomes are unknown."}
-        (model_dir / f"{kind}-ranker.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-        print(f"[RL4CO {kind}] {len(groups):,} training groups; {len(comparison):,} held-out replay groups.")
 
-    project = Path(STEP2_TEST_PROJECT_ROOT)
-    prep_path = project / STEP2_TEST_FOLDER / "Step2ARoutingInputs.pkl"
-    prep = pd.read_pickle(prep_path)
+def step2_rebase(path):
+    # Saved manifests hold absolute paths; a new Colab mount point is allowed.
+    path = Path(path)
+    if path.is_file():
+        return path
+    text = str(path).replace(chr(92), "/")
+    marker = "0. TestRL4CO/"
+    if marker in text:
+        moved = Path(STEP2_TEST_PROJECT_ROOT) / text[text.index(marker):]
+        if moved.is_file():
+            return moved
+    raise FileNotFoundError(f"Baseline screening file missing: {path}")
+
+
+def step2_file_sha(path):
+    digest = step2_sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(8 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def step2_ranker_scope(prep):
     scope = prep["rl4co_screening_scope"]
     if "holdout_od_ids" not in scope:
         raise RuntimeError("Run the updated Step 2A.1 before training the request rankers.")
-    pilot_ids = set(scope["pilot_od_ids"])
-    holdout_ids = set(scope["holdout_od_ids"])
-    validation_ids = set(scope["validation_od_ids"])
-    if not pilot_ids.issubset(holdout_ids):
+    result = {name: set(map(str, scope[name + "_od_ids"])) for name in ("pilot", "holdout", "validation")}
+    if not result["pilot"].issubset(result["holdout"]):
         raise ValueError("Every pilot OD pair must be excluded from ranker training.")
-    replay = step2_load_replay(project, prep)
-    ranker_dir = prep_path.parent / "RL4CORequestRanking"
-    ranker_dir.mkdir(parents=True, exist_ok=True)
-    for kind, (rows, path) in zip(("road", "pt"), replay):
-        step2_train_ranker(rows, kind, path, ranker_dir, pilot_ids, holdout_ids)
-    print(f"[RL4CO] Models and replay comparisons saved to {ranker_dir}")
+    return result
+
+
+def step2_check_baseline_scope(manifest, prep, label):
+    if pd.Timestamp(manifest["service_date"]).date() != pd.Timestamp(prep["service_date"]).date():
+        raise ValueError(f"Baseline {label} screening service date differs from this arm's Step 2A.")
+    if manifest.get("cbd_scope_signature") != prep.get("cbd_scope_signature"):
+        raise ValueError(f"Baseline {label} screening used different Step 2A inputs. "
+                         "Run Step 2A for both arms from the same Step 1 outputs.")
+
+
+def step2_load_road_replay(prep, path):
+    road = pd.read_pickle(path)
+    if not road.get("step2da_od_candidate_library_complete"):
+        raise ValueError(f"The Baseline road screening is incomplete: {path}")
+    step2_check_baseline_scope(road, prep, "road")
+    roads = pd.concat([pd.read_parquet(step2_rebase(part)) for part in road["step2da_evaluated_result_part_files"]],
+                      ignore_index=True)
+    unresolved = roads["missing_reason"].fillna("").astype(str).str.startswith("UNRESOLVED_")
+    roads = roads.loc[roads["r5_reachable"].notna() & ~unresolved].reset_index(drop=True)
+    roads["observed_reward"] = step2_relative_time_reward(
+        roads, ["od_id", "road_release_id"], roads["road_travel_time_min"], roads["r5_reachable"].eq(True))
+    return roads
+
+
+def step2_load_pt_replay(prep, path):
+    pt = pd.read_pickle(path)
+    complete = pt.get("step2gb_full_production_complete") or (not STEP2_TEST_FULL_RUN and pt.get("step2gb_complete"))
+    if not complete:
+        raise ValueError(f"The Baseline PT screening (2C.4) is incomplete: {path}")
+    step2_check_baseline_scope(pt, prep, "PT")
+    keys = ["od_id", "routing_window_id", "candidate_id"]
+    candidates = pd.concat([pd.read_parquet(step2_rebase(pt[key])) for key in (
+        "step2ga_detail_candidates_parquet", "step2ga_screened_reserve_candidates_parquet")], ignore_index=True)
+    status = pd.read_parquet(step2_rebase(pt["step2gb_request_status_parquet"]))
+    status = status.loc[~status["request_status"].eq("STATIC_CARRIER_INELIGIBLE_RETAINED_FOR_AUDIT")]
+    for table in (candidates, status):
+        for key in keys:
+            table[key] = table[key].astype(str)
+    transit = candidates.merge(status[keys + ["accepted_option_count"]], on=keys, validate="one_to_one")
+    options = pd.read_parquet(step2_rebase(pt["step2gb_route_options_parquet"]))
+    if options.empty:
+        fastest = pd.Series(dtype=float)
+    else:
+        fastest = (options.assign(candidate_id=options["candidate_id"].astype(str))
+                   .groupby("candidate_id")["exact_pt_travel_time_min"].min())
+    transit["observed_pt_time_min"] = transit["candidate_id"].map(fastest)
+    accepted = pd.to_numeric(transit["accepted_option_count"], errors="raise").gt(0)
+    transit["observed_reward"] = step2_relative_time_reward(
+        transit, ["od_id", "routing_window_id"], transit["observed_pt_time_min"], accepted)
+    return transit
+
+
+def step2_train_ranker(frame, kind, source_path, source_sha, model_dir, scope):
+    groups_by = ["od_id", "road_release_id" if kind == "road" else "routing_window_id"]
+    id_column = "physical_pair_id" if kind == "road" else "candidate_id"
+    old_order = (["screening_rank_score", "straight_line_distance_km_screening_only", id_column]
+                 if kind == "road" else ["step2ga_physical_rank_within_od_window", id_column])
+    if frame.duplicated(groups_by + [id_column]).any():
+        raise ValueError(f"Duplicate Baseline {kind} request identities.")
+    replay_od_ids = frame["od_id"].astype(str)
+    holdout = replay_od_ids.isin(scope["holdout"])
+    validation = frame.loc[replay_od_ids.isin(scope["validation"])].copy()
+    train = frame.loc[~holdout & ~replay_od_ids.isin(scope["validation"])].reset_index(drop=True)
+    test = frame.loc[holdout if STEP2_TEST_FULL_RUN else replay_od_ids.isin(scope["pilot"])].copy()
+    train_cap, val_cap, test_cap = ((224, 24, 12) if kind == "road" else (72, 16, 120))
+    test_keys = list(test.groupby(groups_by, sort=True).indices.values())[:test_cap]
+    test = test.iloc[np.concatenate(test_keys)] if test_keys else test.iloc[:0]
+    reward = train["observed_reward"].to_numpy(np.float32)
+    groups = [ids for ids in train.groupby(groups_by, sort=True).indices.values()
+              if len(ids) > 1 and np.ptp(reward[ids]) > 0]
+    if not groups:
+        raise ValueError(f"Baseline {kind} replay needs groups with differently rewarded requests.")
+    raw = step2_request_features(train, kind)
+    finite = [col[np.isfinite(col)] for col in raw.T]
+    center = np.array([np.median(col) if len(col) else 0 for col in finite], dtype=np.float32)
+    scale = np.array([max(np.std(col), 1e-5) if len(col) else 1 for col in finite], dtype=np.float32)
+    features = step2_normalize_features(raw, center, scale)
+    budget = STEP2_ROAD_REQUEST_BUDGET if kind == "road" else STEP2_PT_REQUEST_BUDGET
+    indices = np.random.default_rng(42).permutation(len(groups))[:train_cap]
+    instances = [(features[groups[i]], reward[groups[i]], budget) for i in indices]
+    valid = [
+        (step2_normalize_features(step2_request_features(group, kind), center, scale),
+         group["observed_reward"].to_numpy(np.float32), budget)
+        for _, group in list(validation.groupby(groups_by, sort=True))[:val_cap]
+    ]
+    policy = pilot_train_attention(instances, Step2RequestReplayEnv, epochs=PILOT_TRAIN_EPOCHS, validation=valid)
+    digest = pilot_policy_digest(policy, f"{STEP2_RANKER_TAG}:{kind}", center, scale)
+    STEP2_REQUEST_RANKERS[kind] = {"policy": policy, "identity": digest, "center": center, "scale": scale}
+    rows = []
+    for key, group in test.groupby(groups_by, sort=True):
+        baseline = group.sort_values(old_order, kind="stable")
+        ranked = step2_rank_requests(baseline, kind)
+        rows.append(dict(zip(groups_by, key), observed_requests=len(group),
+            baseline_first_reward=float(baseline.iloc[0].observed_reward),
+            rl4co_first_reward=float(ranked.iloc[0].observed_reward)))
+    comparison = pd.DataFrame(rows, columns=groups_by + ["observed_requests", "baseline_first_reward", "rl4co_first_reward"])
+    comparison.to_csv(model_dir / f"{kind}-heldout-observed-replay.csv", index=False)
+    pending = model_dir / f"{kind}-ranker.pt.tmp"
+    torch.save({"identity": digest, "policy_state_dict": pilot_policy_state_dict(policy),
+                "center": torch.from_numpy(center), "scale": torch.from_numpy(scale),
+                "reward": STEP2_RANKER_REWARD, "source_sha256": source_sha}, pending)
+    pending.replace(model_dir / f"{kind}-ranker.pt")
+    report = {"kind": kind, "identity": digest, "reward": STEP2_RANKER_REWARD,
+              "reward_rule": "Per OD and departure group: fastest feasible = 1; slower = fastest / own time; infeasible = 0.",
+              "training_source": "Baseline arm of this run", "training_source_file": str(source_path),
+              "training_source_sha256": source_sha,
+              "training_groups_with_reward_contrast": len(groups), "training_groups_used": len(instances),
+              "request_budget": budget, "validation_groups_used": len(valid), "validation_return": policy.validation_return,
+              "heldout_replay_groups": len(comparison),
+              "heldout_replay_groups_with_multiple_observations": int(comparison.observed_requests.gt(1).sum()),
+              "heldout_mean_first_reward_baseline": float(comparison.baseline_first_reward.mean()) if len(comparison) else None,
+              "heldout_mean_first_reward_rl4co": float(comparison.rl4co_first_reward.mean()) if len(comparison) else None,
+              "scope": "Requests the Baseline arm evaluated. Unobserved outcomes are unknown."}
+    (model_dir / f"{kind}-ranker.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"[RL4CO {kind}] Trained on the Baseline arm: {len(groups):,} training groups; "
+          f"{len(comparison):,} held-out replay groups.", flush=True)
+
+
+def step2_train_or_load_ranker(kind, source_path, load_frame, model_dir, scope):
+    if not Path(source_path).is_file():
+        raise FileNotFoundError(f"The {kind} ranker trains on the Baseline arm, which must finish first: {source_path}")
+    source_sha = step2_file_sha(source_path)
+    model_path = model_dir / f"{kind}-ranker.pt"
+    if model_path.is_file():
+        saved = torch.load(model_path, map_location="cpu", weights_only=True)
+        if saved.get("source_sha256") == source_sha and saved.get("reward") == STEP2_RANKER_REWARD:
+            center, scale = (saved[key].numpy() for key in ("center", "scale"))
+            policy = CandidateAttention(2 * len(center))
+            policy.load_state_dict(saved["policy_state_dict"])
+            identity = pilot_policy_digest(policy, f"{STEP2_RANKER_TAG}:{kind}", center, scale)
+            if identity == saved["identity"]:
+                STEP2_REQUEST_RANKERS[kind] = {"policy": policy.to(PILOT_DEVICE).eval(), "identity": identity,
+                                               "center": center, "scale": scale}
+                print(f"[RESUME] Loaded the saved {kind} ranker {identity[:12]} (same Baseline source).", flush=True)
+                return
+    step2_train_ranker(load_frame(), kind, source_path, source_sha, model_dir, scope)
+
+
+def step2_prepare_ranker(kind):
+    prep_path = Path(STEP2_TEST_PROJECT_ROOT) / STEP2_TEST_FOLDER / "Step2ARoutingInputs.pkl"
+    prep = pd.read_pickle(prep_path)
+    model_dir = prep_path.parent / "RL4CORequestRanking"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    if kind == "road":
+        source = step2_arm_file("Baseline", "Step2DConventionalRoutes/Step2DARoadTravelTimeMatrix.pkl")
+        loader = lambda: step2_load_road_replay(prep, source)
+    else:
+        source = step2_arm_file("Baseline", "Step2GBDetailedItineraries/Step2GBDetailedItineraries.pkl")
+        loader = lambda: step2_load_pt_replay(prep, source)
+    step2_train_or_load_ranker(kind, source, loader, model_dir, step2_ranker_scope(prep))
+
+
+if STEP2_USE_RL4CO:
+    step2_prepare_ranker("road")
+    print("[RL4CO] Road ranker ready. The PT ranker trains in Step 2C, after the Baseline arm's PT screening.", flush=True)
 else:
-    print("[BASELINE] Using the original Step2EM screening order.")
+    print("[BASELINE] Using the original Step2EM screening order. These results train the RL4CO rankers.")
 
 ''')
 
@@ -19026,30 +19121,256 @@ _RGR_RUNTIME_TUNING = {
 if not all(name in globals() for name in ('CandidateAttention', 'step2_rank_requests', 'pilot_policy_digest')):
     _tokyo_cbd_run_block('Step 2C restart · PT scoring helpers', 'from pathlib import Path\n\nimport importlib.metadata\n\nimport json\n\nimport subprocess\n\nimport sys\n\nimport numpy as np\n\nimport pandas as pd\n\nif \'STEP2_TEST_FOLDER\' not in globals():\n    raise RuntimeError(\'Run the Step 2A.0 setup cell first.\')\n\ntry:\n    rl4co_version = importlib.metadata.version(\'rl4co\')\nexcept importlib.metadata.PackageNotFoundError:\n    rl4co_version = None\nif rl4co_version != \'0.7.0\':\n    subprocess.check_call([sys.executable, \'-m\', \'pip\', \'install\', \'-q\', \'rl4co==0.7.0\'])\n\nimport torch\nfrom torch import nn\nfrom tensordict import TensorDict\nfrom rl4co.envs.common.base import RL4COEnvBase\nfrom rl4co.models import REINFORCE\nfrom rl4co.models.rl.reinforce.baselines import REINFORCEBaseline\nPILOT_DEVICE = torch.device(\'cuda\' if torch.cuda.is_available() else \'cpu\')\nclass CandidateAttention(nn.Module):\n    """Encode the available actions jointly and assign each action a logit."""\n\n    def __init__(self, feature_count):\n        super().__init__()\n        self.project = nn.Linear(feature_count, MODEL_DIM)\n        self.encoder = nn.MultiheadAttention(MODEL_DIM, MODEL_HEADS, dropout=MODEL_DROPOUT, batch_first=True)\n        self.norm = nn.LayerNorm(MODEL_DIM)\n        self.pointer = nn.Linear(MODEL_DIM, MODEL_DIM, bias=False)\n\n    def forward(self, features):\n        embedded = self.project(features.unsqueeze(0))\n        context, _ = self.encoder(embedded, embedded, embedded, need_weights=False)\n        encoded = self.norm(embedded + context)\n        query = self.pointer(encoded.mean(dim=1, keepdim=True))\n        return 10 * torch.tanh((encoded * query).sum(-1).squeeze(0) / MODEL_DIM ** 0.5)\n\n    @torch.no_grad()\n    def score(self, features):\n        inputs = torch.as_tensor(features, dtype=torch.float32, device=self.project.weight.device)\n        parts = []\n        if len(inputs) <= POMO_SCORE_CHUNK:\n            return self(inputs).cpu().numpy()\n        for start in range(0, len(inputs), POMO_SCORE_CHUNK):\n            parts.append(self(inputs[start:start + POMO_SCORE_CHUNK]).cpu().numpy())\n        return np.concatenate(parts)\nclass SharedStartBaseline(REINFORCEBaseline):\n    """The reference is the mean reward across starts of this instance."""\n\n    def eval(self, td, reward, env=None):\n        return (td[\'reference_reward\'], 0)\nclass PilotDecisionEnv(RL4COEnvBase):\n    """TensorDict adapter for variable-length lists of feasible actions."""\n    name = \'tokyo_cbd_pilot\'\n\n    def __init__(self):\n        super().__init__(seed=42, check_solution=False)\n\n    def _set_seed(self, seed):\n        self.rng = torch.Generator().manual_seed(seed)\n\n    def _reset(self, td=None, batch_size=None):\n        return self.observation()\n\n    def observation(self, reward=0.0, done=False):\n        features = np.empty((0, self.feature_count), np.float32) if done else self.features()\n        if not done and (features.ndim != 2 or not len(features) or (not np.isfinite(features).all())):\n            raise ValueError(\'Expected a nonempty matrix of finite feasible action features.\')\n        return TensorDict({\'features\': torch.as_tensor(features, dtype=torch.float32), \'action_mask\': torch.ones(len(features), dtype=torch.bool), \'reward\': torch.tensor(reward, dtype=torch.float32), \'done\': torch.tensor(done)}, batch_size=[])\n\n    def _step(self, td):\n        action = int(td[\'action\'])\n        if not 0 <= action < len(td[\'action_mask\']) or not td[\'action_mask\'][action]:\n            raise ValueError(\'Action outside the current feasible choices.\')\n        reward, done = self.advance(action)\n        return self.observation(reward, done)\n\n    def _get_reward(self, td, actions):\n        return td[\'reward\']\ndef pilot_rollout(env, policy, greedy, first=None):\n    state = env._reset()\n    device = next(policy.parameters()).device\n    reward, log_probabilities = (0.0, [])\n    while not bool(state[\'done\']):\n        features = state[\'features\'].to(device)\n        mask = state[\'action_mask\'].to(device)\n        if first is not None:\n            action = torch.tensor(first, device=device)\n            first = None\n        else:\n            logits = torch.cat([policy(piece) for piece in features.split(POMO_SCORE_CHUNK)])\n            logits = logits.masked_fill(~mask, -torch.inf)\n            distribution = torch.distributions.Categorical(logits=logits)\n            action = logits.argmax() if greedy else distribution.sample()\n            if not greedy:\n                log_probabilities.append(distribution.log_prob(action))\n        state = env.step(state.set(\'action\', action.cpu()))[\'next\']\n        reward += float(state[\'reward\'])\n    return (reward, torch.stack(log_probabilities).sum() if log_probabilities else None)\ndef pilot_train_attention(instances, make_env, *, epochs, validation, batch_size=16, checkpoint=None, input_identity=None):\n    if not instances:\n        raise ValueError(\'No training instances are available for the attention policy.\')\n    cuda_devices = list(range(torch.cuda.device_count())) if PILOT_DEVICE.type == \'cuda\' else []\n    with torch.random.fork_rng(devices=cuda_devices):\n        torch.manual_seed(42)\n        rng = np.random.default_rng(42)\n        env = make_env(instances[0])\n        policy = CandidateAttention(env.feature_count).to(PILOT_DEVICE)\n        model = REINFORCE(env, policy, baseline=SharedStartBaseline())\n        optimizer = torch.optim.Adam(policy.parameters(), lr=MODEL_LR, weight_decay=0)\n        print(f\'[RL4CO] {type(env).__name__}: {PILOT_DEVICE}\', flush=True)\n        best_score, best_state = (-np.inf, None)\n        first_epoch = 0\n        identity = pilot_training_identity(input_identity, epochs, batch_size)\n        if checkpoint is not None and checkpoint.is_file():\n            saved = torch.load(checkpoint, map_location=\'cpu\', weights_only=True)\n            if saved.get(\'identity\') == identity:\n                first_epoch = saved[\'epoch\']\n                policy.load_state_dict(saved[\'model\'])\n                optimizer.load_state_dict(saved[\'optimizer\'])\n                best_score, best_state = (saved[\'best_score\'], saved[\'best_state\'])\n                rng.bit_generator.state = saved[\'numpy_rng\']\n                torch.random.set_rng_state(saved[\'torch_rng\'])\n                if len(saved[\'cuda_rng\']) == len(cuda_devices) and cuda_devices:\n                    torch.cuda.set_rng_state_all(saved[\'cuda_rng\'])\n                print(f\'[RESUME] {type(env).__name__}: {first_epoch}/{epochs} epochs on Drive.\', flush=True)\n        for epoch in range(first_epoch, epochs):\n            policy.train()\n            order = rng.permutation(len(instances))\n            for start in range(0, len(order), batch_size):\n                indices = order[start:start + batch_size]\n                optimizer.zero_grad(set_to_none=True)\n                for index in indices:\n                    instance = instances[index]\n                    action_count = len(make_env(instance)._reset()[\'features\'])\n                    count = min(POMO_STARTS, action_count)\n                    if count < 2:\n                        continue\n                    firsts = rng.choice(action_count, size=count, replace=False)\n                    rollouts = [pilot_rollout(make_env(instance), policy, False, int(first)) for first in firsts]\n                    returns = np.asarray([reward for reward, _ in rollouts])\n                    learnable = [(reward, logp) for reward, logp in rollouts if logp is not None]\n                    if not learnable:\n                        continue\n                    batch = TensorDict({\'reference_reward\': torch.full((len(learnable),), float(returns.mean()), device=PILOT_DEVICE)}, batch_size=[len(learnable)])\n                    loss = model.calculate_loss(batch, batch, {\'reward\': torch.tensor([reward for reward, _ in learnable], dtype=torch.float32, device=PILOT_DEVICE), \'log_likelihood\': torch.stack([lp for _, lp in learnable])})[\'loss\']\n                    if not torch.isfinite(loss):\n                        raise ValueError(\'Non-finite REINFORCE loss.\')\n                    (loss * len(learnable) / count / len(indices)).backward()\n                torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)\n                optimizer.step()\n            policy.eval()\n            with torch.no_grad():\n                score = float(np.mean([pilot_rollout(make_env(case), policy, True)[0] for case in validation])) if validation else None\n            if score is not None and score > best_score:\n                best_score, best_state = (score, {k: v.clone() for k, v in pilot_policy_state_dict(policy).items()})\n            if checkpoint is not None:\n                checkpoint.parent.mkdir(parents=True, exist_ok=True)\n                pending = checkpoint.with_suffix(\'.tmp\')\n                torch.save(dict(identity=identity, epoch=epoch + 1, model=pilot_policy_state_dict(policy), optimizer=optimizer.state_dict(), best_score=best_score, best_state=best_state, numpy_rng=rng.bit_generator.state, torch_rng=torch.random.get_rng_state(), cuda_rng=torch.cuda.get_rng_state_all() if cuda_devices else []), pending)\n                pending.replace(checkpoint)\n            print(f\'[RL4CO] {type(env).__name__} epoch {epoch + 1}/{epochs}, validation={score}\', flush=True)\n        if best_state is not None:\n            policy.load_state_dict(best_state)\n        policy.validation_return = best_score if best_state is not None else None\n    return policy.eval()\ndef pilot_training_identity(source, epochs, batch_size):\n    payload = (source, epochs, batch_size, MODEL_DIM, MODEL_HEADS, MODEL_DROPOUT, MODEL_LR, POMO_STARTS, POMO_SCORE_CHUNK)\n    return step2_sha256(repr(payload).encode(\'utf-8\')).hexdigest()\ndef pilot_policy_state_dict(policy):\n    return {key: value.detach().cpu() for key, value in policy.state_dict().items()}\ndef pilot_policy_digest(policy, tag, *arrays):\n    digest = step2_sha256(tag.encode())\n    for value in (*arrays, *pilot_policy_state_dict(policy).values()):\n        digest.update(np.asarray(value).tobytes())\n    return digest.hexdigest()\nSTEP2_REQUEST_RANKERS = {}\n\ndef step2_ranker_identity(kind):\n    if not STEP2_USE_RL4CO:\n        return \'ORIGINAL_ORDER\'\n    if kind not in STEP2_REQUEST_RANKERS:\n        raise RuntimeError(\'Run Step 2B.0 before RL4CO screening.\')\n    return STEP2_REQUEST_RANKERS[kind][\'identity\']\n\ndef step2_request_features(frame, kind):\n    if kind == \'road\':\n        names = [\'straight_line_distance_km_screening_only\', \'screening_driving_time_min\', \'screening_tailpipe_co2_kg\', \'mapping_activation_tier\', \'screening_rank_score\']\n        extra = [frame[\'vehicle_profile\'].eq(\'TRUCK\'), frame[\'road_release_id\'].eq(\'ROAD_RELEASE_1400\')]\n    else:\n        names = [\'physical_pt_travel_time_min\', \'step2ga_physical_rank_within_od_window\']\n        departure = pd.to_datetime(frame[\'departure_time_slice\'], errors=\'coerce\')\n        extra = [frame[\'physical_screen_promising\'], departure.dt.hour + departure.dt.minute / 60]\n    return np.column_stack([pd.to_numeric(column, errors=\'coerce\').to_numpy(dtype=np.float32, na_value=np.nan) for column in [*[frame[name] for name in names], *extra]])\n\ndef step2_normalize_features(features, center, scale):\n    present = np.isfinite(features)\n    values = np.where(present, features, center)\n    return np.column_stack((np.clip((values - center) / scale, -8, 8), ~present)).astype(np.float32)\n\ndef step2_rank_requests(frame, kind):\n    if frame.empty or not STEP2_USE_RL4CO:\n        return frame\n    step2_ranker_identity(kind)\n    ranker = STEP2_REQUEST_RANKERS[kind]\n    x = step2_normalize_features(step2_request_features(frame, kind), ranker[\'center\'], ranker[\'scale\'])\n    scores = ranker[\'policy\'].score(x)\n    return frame.iloc[np.argsort(-scores, kind=\'stable\')]')
 
-# A fresh kernel needs the committed road outputs and the exact saved PT ranker.
+# A fresh kernel needs the committed road outputs. The PT ranker is trained (or reloaded)
+# from the Baseline arm's 2C.4 results just before the RL4CO arm's 2C.4.
 for _arm in SCREENING_ARMS:
     _road = Path(STEP2_TEST_PROJECT_ROOT) / "0. TestRL4CO" / f"Step2{step2_mode}-{_arm}-AttentionRollout"
     _road /= "Step2DConventionalRoutes/Step2DCConventionalRoutes.pkl"
     if not _road.is_file():
         raise FileNotFoundError(f"Step 2C needs the finished Step 2B road outputs for {_arm}: {_road}")
 
-def load_saved_pt_ranker():
-    folder = Path(STEP2_TEST_PROJECT_ROOT) / "0. TestRL4CO" / f"Step2{step2_mode}-RL4CO-AttentionRollout"
-    path = folder / "RL4CORequestRanking/pt-ranker.pt"
-    if not path.is_file():
-        raise FileNotFoundError(f"Run Step 2B to finish the missing PT ranker: {path}")
-    saved = torch.load(path, map_location="cpu", weights_only=True)
-    center, scale = (saved[key].numpy() for key in ("center", "scale"))
-    policy = CandidateAttention(2 * len(center))
-    policy.load_state_dict(saved["policy_state_dict"])
-    identity = pilot_policy_digest(policy, "STEP2_ATTENTION_POMO_V2:pt", center, scale)
-    if identity != saved["identity"]:
-        raise ValueError(f"Saved PT ranker failed its identity check: {path}")
-    STEP2_REQUEST_RANKERS["pt"] = dict(policy=policy.to(PILOT_DEVICE).eval(), center=center, scale=scale,
-                                      identity=identity)
-    print(f"[RESUME] Loaded the exact saved PT ranker {identity[:12]} from Drive.", flush=True)
+# ---------------------------------------------------------------------------
+# REQUEST RANKERS: TRAINED ON THIS RUN'S BASELINE ARM (shared by Step 2B and 2C)
+# The Baseline arm screens requests in the original order first. Its saved
+# results train the RL4CO rankers: road in Step 2B.0, PT in Step 2C before 2C.4.
+# Reward (relative time, per OD and departure group): the fastest feasible
+# request scores 1, a slower one scores fastest / own time, infeasible scores 0.
+# A saved ranker is reused only when it was trained on the same Baseline file.
+# ---------------------------------------------------------------------------
+import json
+from pathlib import Path
 
-load_saved_pt_ranker()
+import numpy as np
+import pandas as pd
+
+STEP2_RANKER_REWARD = "RELATIVE_TIME_V1"
+STEP2_RANKER_TAG = "STEP2_ATTENTION_POMO_V3_" + STEP2_RANKER_REWARD
+
+if "PilotDecisionEnv" in globals():
+
+    class Step2RequestReplayEnv(PilotDecisionEnv):
+        """Train on evaluated requests. Unobserved routes have no replay reward."""
+        name = "tokyo_route_screening_replay"
+
+        def __init__(self, instance):
+            super().__init__()
+            self.x, self.rewards, self.budget = instance
+            self.feature_count = self.x.shape[1]
+            self.remaining = list(range(len(self.x)))
+            self.best = 0.0
+            self.checks = 0
+
+        def features(self):
+            return self.x[self.remaining]
+
+        def advance(self, action):
+            choice = self.remaining.pop(action)
+            self.best = max(self.best, float(self.rewards[choice]))
+            self.checks += 1
+            # Reward each usable checked request. Earlier checks get higher weight.
+            weight = (self.budget + 1 - self.checks) / self.budget
+            return float(self.rewards[choice]) * weight, self.checks >= self.budget or not self.remaining
+
+
+def step2_relative_time_reward(frame, group_keys, minutes, feasible):
+    """Fastest feasible request in its group = 1; slower = fastest / own; infeasible = 0."""
+    feasible = pd.Series(feasible, index=frame.index).fillna(False).astype(bool)
+    minutes = pd.to_numeric(pd.Series(minutes, index=frame.index), errors="coerce")
+    invalid = feasible & (minutes.isna() | minutes.lt(0) | ~np.isfinite(minutes.fillna(0)))
+    if invalid.any():
+        raise ValueError(f"{int(invalid.sum()):,} feasible screened requests have no valid travel time.")
+    own = minutes.where(feasible)
+    best = own.groupby([frame[key].astype(str) for key in group_keys]).transform("min")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        relative = np.where(own.gt(0), best / own, 1.0)
+    return np.where(feasible, relative, 0.0).astype(np.float32)
+
+
+def step2_arm_file(arm, relative):
+    return (Path(STEP2_TEST_PROJECT_ROOT) / "0. TestRL4CO" /
+            f"Step2{step2_mode}-{arm}-AttentionRollout" / relative)
+
+
+def step2_rebase(path):
+    # Saved manifests hold absolute paths; a new Colab mount point is allowed.
+    path = Path(path)
+    if path.is_file():
+        return path
+    text = str(path).replace(chr(92), "/")
+    marker = "0. TestRL4CO/"
+    if marker in text:
+        moved = Path(STEP2_TEST_PROJECT_ROOT) / text[text.index(marker):]
+        if moved.is_file():
+            return moved
+    raise FileNotFoundError(f"Baseline screening file missing: {path}")
+
+
+def step2_file_sha(path):
+    digest = step2_sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(8 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def step2_ranker_scope(prep):
+    scope = prep["rl4co_screening_scope"]
+    if "holdout_od_ids" not in scope:
+        raise RuntimeError("Run the updated Step 2A.1 before training the request rankers.")
+    result = {name: set(map(str, scope[name + "_od_ids"])) for name in ("pilot", "holdout", "validation")}
+    if not result["pilot"].issubset(result["holdout"]):
+        raise ValueError("Every pilot OD pair must be excluded from ranker training.")
+    return result
+
+
+def step2_check_baseline_scope(manifest, prep, label):
+    if pd.Timestamp(manifest["service_date"]).date() != pd.Timestamp(prep["service_date"]).date():
+        raise ValueError(f"Baseline {label} screening service date differs from this arm's Step 2A.")
+    if manifest.get("cbd_scope_signature") != prep.get("cbd_scope_signature"):
+        raise ValueError(f"Baseline {label} screening used different Step 2A inputs. "
+                         "Run Step 2A for both arms from the same Step 1 outputs.")
+
+
+def step2_load_road_replay(prep, path):
+    road = pd.read_pickle(path)
+    if not road.get("step2da_od_candidate_library_complete"):
+        raise ValueError(f"The Baseline road screening is incomplete: {path}")
+    step2_check_baseline_scope(road, prep, "road")
+    roads = pd.concat([pd.read_parquet(step2_rebase(part)) for part in road["step2da_evaluated_result_part_files"]],
+                      ignore_index=True)
+    unresolved = roads["missing_reason"].fillna("").astype(str).str.startswith("UNRESOLVED_")
+    roads = roads.loc[roads["r5_reachable"].notna() & ~unresolved].reset_index(drop=True)
+    roads["observed_reward"] = step2_relative_time_reward(
+        roads, ["od_id", "road_release_id"], roads["road_travel_time_min"], roads["r5_reachable"].eq(True))
+    return roads
+
+
+def step2_load_pt_replay(prep, path):
+    pt = pd.read_pickle(path)
+    complete = pt.get("step2gb_full_production_complete") or (not STEP2_TEST_FULL_RUN and pt.get("step2gb_complete"))
+    if not complete:
+        raise ValueError(f"The Baseline PT screening (2C.4) is incomplete: {path}")
+    step2_check_baseline_scope(pt, prep, "PT")
+    keys = ["od_id", "routing_window_id", "candidate_id"]
+    candidates = pd.concat([pd.read_parquet(step2_rebase(pt[key])) for key in (
+        "step2ga_detail_candidates_parquet", "step2ga_screened_reserve_candidates_parquet")], ignore_index=True)
+    status = pd.read_parquet(step2_rebase(pt["step2gb_request_status_parquet"]))
+    status = status.loc[~status["request_status"].eq("STATIC_CARRIER_INELIGIBLE_RETAINED_FOR_AUDIT")]
+    for table in (candidates, status):
+        for key in keys:
+            table[key] = table[key].astype(str)
+    transit = candidates.merge(status[keys + ["accepted_option_count"]], on=keys, validate="one_to_one")
+    options = pd.read_parquet(step2_rebase(pt["step2gb_route_options_parquet"]))
+    if options.empty:
+        fastest = pd.Series(dtype=float)
+    else:
+        fastest = (options.assign(candidate_id=options["candidate_id"].astype(str))
+                   .groupby("candidate_id")["exact_pt_travel_time_min"].min())
+    transit["observed_pt_time_min"] = transit["candidate_id"].map(fastest)
+    accepted = pd.to_numeric(transit["accepted_option_count"], errors="raise").gt(0)
+    transit["observed_reward"] = step2_relative_time_reward(
+        transit, ["od_id", "routing_window_id"], transit["observed_pt_time_min"], accepted)
+    return transit
+
+
+def step2_train_ranker(frame, kind, source_path, source_sha, model_dir, scope):
+    groups_by = ["od_id", "road_release_id" if kind == "road" else "routing_window_id"]
+    id_column = "physical_pair_id" if kind == "road" else "candidate_id"
+    old_order = (["screening_rank_score", "straight_line_distance_km_screening_only", id_column]
+                 if kind == "road" else ["step2ga_physical_rank_within_od_window", id_column])
+    if frame.duplicated(groups_by + [id_column]).any():
+        raise ValueError(f"Duplicate Baseline {kind} request identities.")
+    replay_od_ids = frame["od_id"].astype(str)
+    holdout = replay_od_ids.isin(scope["holdout"])
+    validation = frame.loc[replay_od_ids.isin(scope["validation"])].copy()
+    train = frame.loc[~holdout & ~replay_od_ids.isin(scope["validation"])].reset_index(drop=True)
+    test = frame.loc[holdout if STEP2_TEST_FULL_RUN else replay_od_ids.isin(scope["pilot"])].copy()
+    train_cap, val_cap, test_cap = ((224, 24, 12) if kind == "road" else (72, 16, 120))
+    test_keys = list(test.groupby(groups_by, sort=True).indices.values())[:test_cap]
+    test = test.iloc[np.concatenate(test_keys)] if test_keys else test.iloc[:0]
+    reward = train["observed_reward"].to_numpy(np.float32)
+    groups = [ids for ids in train.groupby(groups_by, sort=True).indices.values()
+              if len(ids) > 1 and np.ptp(reward[ids]) > 0]
+    if not groups:
+        raise ValueError(f"Baseline {kind} replay needs groups with differently rewarded requests.")
+    raw = step2_request_features(train, kind)
+    finite = [col[np.isfinite(col)] for col in raw.T]
+    center = np.array([np.median(col) if len(col) else 0 for col in finite], dtype=np.float32)
+    scale = np.array([max(np.std(col), 1e-5) if len(col) else 1 for col in finite], dtype=np.float32)
+    features = step2_normalize_features(raw, center, scale)
+    budget = STEP2_ROAD_REQUEST_BUDGET if kind == "road" else STEP2_PT_REQUEST_BUDGET
+    indices = np.random.default_rng(42).permutation(len(groups))[:train_cap]
+    instances = [(features[groups[i]], reward[groups[i]], budget) for i in indices]
+    valid = [
+        (step2_normalize_features(step2_request_features(group, kind), center, scale),
+         group["observed_reward"].to_numpy(np.float32), budget)
+        for _, group in list(validation.groupby(groups_by, sort=True))[:val_cap]
+    ]
+    policy = pilot_train_attention(instances, Step2RequestReplayEnv, epochs=PILOT_TRAIN_EPOCHS, validation=valid)
+    digest = pilot_policy_digest(policy, f"{STEP2_RANKER_TAG}:{kind}", center, scale)
+    STEP2_REQUEST_RANKERS[kind] = {"policy": policy, "identity": digest, "center": center, "scale": scale}
+    rows = []
+    for key, group in test.groupby(groups_by, sort=True):
+        baseline = group.sort_values(old_order, kind="stable")
+        ranked = step2_rank_requests(baseline, kind)
+        rows.append(dict(zip(groups_by, key), observed_requests=len(group),
+            baseline_first_reward=float(baseline.iloc[0].observed_reward),
+            rl4co_first_reward=float(ranked.iloc[0].observed_reward)))
+    comparison = pd.DataFrame(rows, columns=groups_by + ["observed_requests", "baseline_first_reward", "rl4co_first_reward"])
+    comparison.to_csv(model_dir / f"{kind}-heldout-observed-replay.csv", index=False)
+    pending = model_dir / f"{kind}-ranker.pt.tmp"
+    torch.save({"identity": digest, "policy_state_dict": pilot_policy_state_dict(policy),
+                "center": torch.from_numpy(center), "scale": torch.from_numpy(scale),
+                "reward": STEP2_RANKER_REWARD, "source_sha256": source_sha}, pending)
+    pending.replace(model_dir / f"{kind}-ranker.pt")
+    report = {"kind": kind, "identity": digest, "reward": STEP2_RANKER_REWARD,
+              "reward_rule": "Per OD and departure group: fastest feasible = 1; slower = fastest / own time; infeasible = 0.",
+              "training_source": "Baseline arm of this run", "training_source_file": str(source_path),
+              "training_source_sha256": source_sha,
+              "training_groups_with_reward_contrast": len(groups), "training_groups_used": len(instances),
+              "request_budget": budget, "validation_groups_used": len(valid), "validation_return": policy.validation_return,
+              "heldout_replay_groups": len(comparison),
+              "heldout_replay_groups_with_multiple_observations": int(comparison.observed_requests.gt(1).sum()),
+              "heldout_mean_first_reward_baseline": float(comparison.baseline_first_reward.mean()) if len(comparison) else None,
+              "heldout_mean_first_reward_rl4co": float(comparison.rl4co_first_reward.mean()) if len(comparison) else None,
+              "scope": "Requests the Baseline arm evaluated. Unobserved outcomes are unknown."}
+    (model_dir / f"{kind}-ranker.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"[RL4CO {kind}] Trained on the Baseline arm: {len(groups):,} training groups; "
+          f"{len(comparison):,} held-out replay groups.", flush=True)
+
+
+def step2_train_or_load_ranker(kind, source_path, load_frame, model_dir, scope):
+    if not Path(source_path).is_file():
+        raise FileNotFoundError(f"The {kind} ranker trains on the Baseline arm, which must finish first: {source_path}")
+    source_sha = step2_file_sha(source_path)
+    model_path = model_dir / f"{kind}-ranker.pt"
+    if model_path.is_file():
+        saved = torch.load(model_path, map_location="cpu", weights_only=True)
+        if saved.get("source_sha256") == source_sha and saved.get("reward") == STEP2_RANKER_REWARD:
+            center, scale = (saved[key].numpy() for key in ("center", "scale"))
+            policy = CandidateAttention(2 * len(center))
+            policy.load_state_dict(saved["policy_state_dict"])
+            identity = pilot_policy_digest(policy, f"{STEP2_RANKER_TAG}:{kind}", center, scale)
+            if identity == saved["identity"]:
+                STEP2_REQUEST_RANKERS[kind] = {"policy": policy.to(PILOT_DEVICE).eval(), "identity": identity,
+                                               "center": center, "scale": scale}
+                print(f"[RESUME] Loaded the saved {kind} ranker {identity[:12]} (same Baseline source).", flush=True)
+                return
+    step2_train_ranker(load_frame(), kind, source_path, source_sha, model_dir, scope)
+
+
+def step2_prepare_ranker(kind):
+    prep_path = Path(STEP2_TEST_PROJECT_ROOT) / STEP2_TEST_FOLDER / "Step2ARoutingInputs.pkl"
+    prep = pd.read_pickle(prep_path)
+    model_dir = prep_path.parent / "RL4CORequestRanking"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    if kind == "road":
+        source = step2_arm_file("Baseline", "Step2DConventionalRoutes/Step2DARoadTravelTimeMatrix.pkl")
+        loader = lambda: step2_load_road_replay(prep, source)
+    else:
+        source = step2_arm_file("Baseline", "Step2GBDetailedItineraries/Step2GBDetailedItineraries.pkl")
+        loader = lambda: step2_load_pt_replay(prep, source)
+    step2_train_or_load_ranker(kind, source, loader, model_dir, step2_ranker_scope(prep))
 
 
 def resume_pt_package(run, output, marker_name, main_name, identity, publish, read_json, digest):
@@ -24262,6 +24583,8 @@ if __name__ == "__main__":
     step2ga_data = run_step2ga()
 ''')
 
+    if STEP2_USE_RL4CO:
+        step2_prepare_ranker("pt")  # Baseline arm's 2C.4 results; relative-time reward.
     _screen_started = _screen_clock()
     _tokyo_cbd_run_block('Step 2C.4 · Screen detailed itineraries', '''# ============================================================
 # STEP 2G-B — SELECTED-STOP PHYSICAL PT ITINERARIES
@@ -31256,7 +31579,7 @@ RGR_H_SOURCE = (
     '\\n'
     'BASE_DIR = Path("/content/drive/MyDrive/PhDStage1Colab")\\n'
     '\\n'
-    'OUTPUT_DATA_DIR = BASE_DIR / "4. Output Data"\\n'
+    'OUTPUT_DATA_DIR = BASE_DIR / "0. TestRL4CO"  # Placeholder; the caller sets STEP2GB_MANIFEST.\\n'
     '\\n'
     'STEP2GB_DIR = OUTPUT_DATA_DIR / "Step2GBDetailedItineraries"\\n'
     '\\n'
@@ -33601,14 +33924,14 @@ if __name__ == "__main__":
 # ============================================================
 #
 # Inputs:
-#   4. Output Data/Step2GBDetailedItineraries/
+#   <screening-arm folder>/Step2GBDetailedItineraries/
 #       Step2GBDetailedItineraryLegs.parquet
 #       Step2GBRouteOptions.parquet
 #       Step2GBDetailedItineraries.pkl
 #   GTFS ZIP files recorded in the Step 2G-B manifest
 #
 # Canonical outputs:
-#   4. Output Data/Step2HGTFSMatchedItineraries/
+#   <screening-arm folder>/Step2HGTFSMatchedItineraries/
 #       Step2HMatchedItineraryLegs.parquet/.csv
 #       Step2HPTTripSegments.parquet/.csv
 #       Step2HBoardedRides.parquet/.csv
@@ -33620,7 +33943,7 @@ if __name__ == "__main__":
 #       Step2HOutputs.zip                  (optional)
 #
 # Resumable parts:
-#   4. Output Data/Step2HGTFSMatchedItineraries/
+#   <screening-arm folder>/Step2HGTFSMatchedItineraries/
 #       2H_runs/<step2h_run_signature>/
 #           matched_parts/*.parquet
 #           alternative_parts/*.parquet
@@ -37581,14 +37904,14 @@ if __name__ == "__main__":
 # ============================================================
 #
 # Inputs:
-#   4. Output Data/Step2HGTFSMatchedItineraries/
+#   <screening-arm folder>/Step2HGTFSMatchedItineraries/
 #       Step2HMatchedItineraryLegs.parquet
 #       Step2HRouteOptions.parquet
 #       Step2HBoardedRides.parquet
 #       Step2HGTFSMatchedItineraries.pkl
 #
 # Outputs:
-#   4. Output Data/Step2ICompleteMultimodalRoutes/
+#   <screening-arm folder>/Step2ICompleteMultimodalRoutes/
 #       Step2IRoutes.parquet
 #       Step2IRoutes.csv
 #       Step2IRouteLegs.parquet
@@ -41469,17 +41792,17 @@ if __name__ == "__main__":
 # ============================================================
 #
 # Inputs:
-#   4. Output Data/Step2DConventionalRoutes/
+#   <screening-arm folder>/Step2DConventionalRoutes/
 #       Step2DCConventionalRoutes.pkl
 #       Step2DCConventionalRoutes.parquet  (resolved from manifest)
 #
-#   4. Output Data/Step2ICompleteMultimodalRoutes/
+#   <screening-arm folder>/Step2ICompleteMultimodalRoutes/
 #       Step2IRoutes.parquet
 #       Step2IRouteLegs.parquet
 #       Step2ICompleteMultimodalRoutes.pkl
 #
 # Outputs:
-#   4. Output Data/Step2JRouteAttributes/
+#   <screening-arm folder>/Step2JRouteAttributes/
 #       Step2JRouteAttributes.parquet
 #       Step2JRouteAttributes.csv
 #       Step2JRoadReleaseCoverageAudit.parquet / .csv
@@ -44629,16 +44952,16 @@ if __name__ == "__main__":
 # ============================================================
 #
 # Inputs:
-#   4. Output Data/Step2JRouteAttributes/
+#   <screening-arm folder>/Step2JRouteAttributes/
 #       Step2JRouteAttributes.parquet
 #       Step2JRouteAttributes.pkl
 #
-#   4. Output Data/Step2ICompleteMultimodalRoutes/
+#   <screening-arm folder>/Step2ICompleteMultimodalRoutes/
 #       Step2IRouteLegs.parquet
 #       Step2ICompleteMultimodalRoutes.pkl
 #
 # Outputs:
-#   4. Output Data/Step2KDuplicateDominanceFlags/
+#   <screening-arm folder>/Step2KDuplicateDominanceFlags/
 #       Step2KRouteFlags.parquet
 #       Step2KRouteFlags.csv
 #       Step2KRemovedRoutesAudit.parquet
@@ -48646,24 +48969,24 @@ if __name__ == "__main__":
 # ============================================================
 #
 # Inputs:
-#   4. Output Data/Step2LCandidatePoolFlags/
+#   <screening-arm folder>/Step2LCandidatePoolFlags/
 #       Step2LCandidateFlags.parquet
 #       Step2LCandidatePoolFlags.pkl
 #
-#   4. Output Data/Step2ICompleteMultimodalRoutes/
+#   <screening-arm folder>/Step2ICompleteMultimodalRoutes/
 #       Step2IRouteLegs.parquet
 #       Step2ICompleteMultimodalRoutes.pkl
 #
-#   4. Output Data/Step2HGTFSMatchedItineraries/
+#   <screening-arm folder>/Step2HGTFSMatchedItineraries/
 #       Step2HPTTripSegments.parquet
 #       Step2HGTFSMatchedItineraries.pkl
 #
-#   4. Output Data/Step2KDuplicateDominanceFlags/
+#   <screening-arm folder>/Step2KDuplicateDominanceFlags/
 #       Step2KRemovedRoutesAudit.parquet
 #       Step2KDuplicateDominanceFlags.pkl
 #
 # Outputs:
-#   4. Output Data/Step2MFinalRouteGeneration/
+#   <screening-arm folder>/Step2MFinalRouteGeneration/
 #       Step2MFinalRoutes.parquet/.csv
 #       Step2MFinalRouteLegs.parquet/.csv
 #       Step2MFinalPTTripSegments.parquet/.csv
