@@ -1,4 +1,4 @@
-# STEP 4A - full cell copied from docs/RevRL4COCODE.txt, lines 65343-65941.
+# STEP 4A - full cell copied from docs/RevRL4COCODE.txt, lines 65440-66054.
 # Replace the whole '6. STEP 4' cell in Colab with this code.
 
 # Step 4A. Initialize and verify all four pools, then estimate passenger supply.
@@ -57,7 +57,7 @@ if not all(name in globals() for name in (
         filename = "<Tokyo CBD " + label + ">"
         linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
         exec(compile(source, filename, "exec", dont_inherit=True), globals())
-    _tokyo_cbd_run_block('Step 4A restart · Drive and run settings', '# ============================================================\n# COLAB SETUP A — INSTALL PACKAGES AND MOUNT GOOGLE DRIVE\n# ============================================================\nimport os\nimport warnings\n\nwarnings.filterwarnings("ignore", category=DeprecationWarning)\nwarnings.filterwarnings("ignore", category=PendingDeprecationWarning)\nwarnings.filterwarnings("ignore", category=FutureWarning,\n                        message=r".*(?:deprecat|will be removed|scheduled for removal).*")\n# Child Python processes inherit the same category filters.\ndeprecation_filters = [\n    "ignore::DeprecationWarning", "ignore::PendingDeprecationWarning",\n]\nexisting_filters = os.environ.get("PYTHONWARNINGS", "").split(",")\nos.environ["PYTHONWARNINGS"] = ",".join(dict.fromkeys(\n    item for item in [*existing_filters, *deprecation_filters] if item\n))\nimport importlib.util\nimport subprocess\nimport sys\nfrom pathlib import Path\nfrom google.colab import drive\n\nPACKAGE_SPECS = {\n    "pandas": "pandas",\n    "numpy": "numpy",\n    "scipy": "scipy",\n    "pyarrow": "pyarrow",\n}\n\nmissing = [spec for module, spec in PACKAGE_SPECS.items() if importlib.util.find_spec(module) is None]\nif missing:\n    print("Installing missing packages:", missing)\n    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])\nelse:\n    print("All required packages are already installed.")\n\n# Reuse an existing Drive mount when available.\ncandidates = [Path("/content/drive"), Path("/content/phd_google_drive")]\nDRIVE_MOUNTPOINT = next(\n    (p for p in candidates if os.path.ismount(p) and (p / "MyDrive").is_dir()),\n    None,\n)\n\nif DRIVE_MOUNTPOINT is None:\n    DRIVE_MOUNTPOINT = candidates[0]\n    attempt = 0\n\n    # An occupied mountpoint caused the previous Colab error.\n    # Choose another path without deleting or moving existing files.\n    while DRIVE_MOUNTPOINT.is_symlink() or (\n        DRIVE_MOUNTPOINT.exists()\n        and (not DRIVE_MOUNTPOINT.is_dir() or any(DRIVE_MOUNTPOINT.iterdir()))\n    ):\n        attempt += 1\n        suffix = "" if attempt == 1 else f"_{attempt}"\n        DRIVE_MOUNTPOINT = Path(f"/content/phd_google_drive{suffix}")\n\n    drive.mount(str(DRIVE_MOUNTPOINT))\nelse:\n    print(f"Google Drive already mounted: {DRIVE_MOUNTPOINT}")\n\nROOT = DRIVE_MOUNTPOINT / "MyDrive" / "PhDStage1Colab"\nBASE_DIR = ROOT\n\nprint(f"Drive mount: {DRIVE_MOUNTPOINT}")\nprint(f"Project: {ROOT}")\nprint(f"Project folder exists: {ROOT.is_dir()}")\n\n# STEP 2A.0 — TEST CONFIGURATION\n# Run this cell first. Run 2A.1 onward again when changing modes.\nSTEP2_TEST_FULL_RUN = True     # Set False for an optional reduced screening/journey pilot.\nSTEP2_USE_RL4CO = True          # False: original screening order in a separate folder.\nSTEP2_PILOT_OD_PAIRS = 6\nSTEP2_ROAD_REQUEST_BUDGET = 32  # Per OD and road operating period.\nSTEP2_PT_REQUEST_BUDGET = 32     # Per OD and PT departure window.\nSTEP3_EXPANSION_BUDGET = 256    # Per cohort, for both beam rankings.\nSTEP3_BENCHMARK_COHORTS = 24\nPILOT_TRAIN_EPOCHS = 8\nfor name in ("STEP2_ROAD_REQUEST_BUDGET", "STEP2_PT_REQUEST_BUDGET",\n             "STEP3_EXPANSION_BUDGET", "STEP3_BENCHMARK_COHORTS", "PILOT_TRAIN_EPOCHS"):\n    if not isinstance(globals()[name], int) or globals()[name] <= 0:\n        raise ValueError(f"{name} must be a positive integer.")\n\nfrom hashlib import sha256 as step2_sha256\n\nSTEP2_TEST_PROJECT_ROOT = ROOT\nstep2_mode = "Full" if STEP2_TEST_FULL_RUN else "Pilot"\nfrom time import perf_counter as _screen_clock\n\nSCREENING_TIMES = {}\nSCREENING_ARMS = ("Baseline", "RL4CO")\nMODEL_DIM, MODEL_HEADS, MODEL_DROPOUT = 256, 8, 0.1\nMODEL_LR = 1e-4\nPOMO_STARTS = 4\nPOMO_SCORE_CHUNK = 128\nSTEP4_EXISTING_RUN = None  # Optional exact existing Step 4 run folder.\nSTEP4_MODE = "full"  # "pilot" restricts Step 4 to eight OD–carrier groups per pool.\n\ndef select_screening_arm(arm):\n    global STEP2_USE_RL4CO, STEP2_TEST_FOLDER\n    if arm not in SCREENING_ARMS:\n        raise ValueError(f"Unknown screening arm: {arm}")\n    STEP2_USE_RL4CO = arm == "RL4CO"\n    STEP2_TEST_FOLDER = f"0. TestRL4CO/Step2{step2_mode}-{arm}-AttentionRollout"\n    print(f"[STEP 2] {step2_mode} / {arm}: {STEP2_TEST_PROJECT_ROOT / STEP2_TEST_FOLDER}")\n\n\n\n# Reuse an exact checkpoint identity. Published filenames keep their existing\n# locations; intermediate checkpoints for another identity are left in place.\ndef reuse_generated_output_slot(parent, relative, identity, *, prefix="", preserve_children=False, pointer=None):\n    import hashlib\n    import json\n    import re\n    from pathlib import Path\n\n    arm_root = (Path(STEP2_TEST_PROJECT_ROOT) / STEP2_TEST_FOLDER).resolve()\n    parent, relative = Path(parent), Path(relative)\n    if relative.is_absolute() or not relative.parts or ".." in relative.parts:\n        raise ValueError(f"Unexpected generated output path: {relative}")\n    if not parent.resolve().is_relative_to(arm_root):\n        raise ValueError(f"Output slot lies outside this screening arm: {parent}")\n    marker_name = ".rl4co-output-slot.json"\n    natural = parent / relative\n    pattern = "*/" * (len(relative.parts) - 1) + prefix + "*"\n\n    def valid_slot(path):\n        if path.is_symlink() or not path.resolve().is_relative_to(parent.resolve()):\n            return False\n        parts = path.relative_to(parent).parts\n        return len(parts) == len(relative.parts) and all(\n            re.fullmatch(r"[a-f0-9]{12,64}", part) for part in parts[:-1]\n        ) and bool(re.fullmatch(re.escape(prefix) + r"[a-f0-9]{12,64}", parts[-1]))\n\n    def signed_identity(path):\n        marker = path / marker_name\n        if not marker.is_file():\n            return None\n        try:\n            return json.loads(marker.read_text(encoding="utf-8"))["identity"]\n        except (OSError, ValueError, KeyError, TypeError):\n            return ""\n\n    def commit(path):\n        path.mkdir(parents=True, exist_ok=True)\n        pending = (path / marker_name).with_suffix(".tmp")\n        pending.write_text(json.dumps({"identity": identity}), encoding="utf-8")\n        pending.replace(path / marker_name)\n        return path\n\n    if not valid_slot(natural):\n        raise ValueError(f"Unsafe generated output slot: {natural}")\n    natural_identity = signed_identity(natural)\n    if natural_identity == identity:\n        return natural\n    # Older code could place a valid identity in a different directory. Find\n    # that exact match before making a new slot. A stale pointer cannot select it.\n    for candidate in sorted(parent.glob(pattern)):\n        if valid_slot(candidate) and candidate.is_dir() and signed_identity(candidate) == identity:\n            return candidate\n    if natural_identity is None and (not natural.exists() or natural.is_dir()):\n        # An unmarked legacy directory at the original hash path belongs to\n        # that hash. The native checkpoint reader still verifies its contents.\n        return commit(natural)\n    ordinal = 0\n    width = len(relative.name) - len(prefix)\n    while True:\n        label = hashlib.sha256(f"{identity}:{ordinal}".encode()).hexdigest()[:width]\n        candidate = natural.with_name(prefix + label)\n        if not valid_slot(candidate):\n            raise ValueError(f"Unsafe generated output slot: {candidate}")\n        if not candidate.exists():\n            return commit(candidate)\n        if signed_identity(candidate) == identity:\n            return candidate\n        ordinal += 1\n\n\n\n# Reconnect to the last explicitly selected notebook settings.\nfrom pathlib import Path\nimport json as _settings_json\n_settings_path = ROOT / "0. TestRL4CO" / ".rl4co-notebook-settings.json"\n_settings_names = (\n    "STEP2_TEST_FULL_RUN", "STEP2_PILOT_OD_PAIRS", "STEP2_ROAD_REQUEST_BUDGET",\n    "STEP2_PT_REQUEST_BUDGET", "STEP3_EXPANSION_BUDGET", "STEP3_BENCHMARK_COHORTS",\n    "PILOT_TRAIN_EPOCHS", "MODEL_DIM", "MODEL_HEADS", "MODEL_DROPOUT", "MODEL_LR",\n    "POMO_STARTS", "POMO_SCORE_CHUNK", "STEP4_EXISTING_RUN", "STEP4_MODE",\n)\nif globals().get("_RESTORE_RL4CO_SETTINGS", False):\n    if _settings_path.is_file():\n        _settings = _settings_json.loads(_settings_path.read_text(encoding="utf-8"))\n        globals().update({name: _settings[name] for name in _settings_names if name in _settings})\nelif ROOT.is_dir():\n    _settings_path.parent.mkdir(parents=True, exist_ok=True)\n    _pending = _settings_path.with_suffix(".tmp")\n    _pending.write_text(_settings_json.dumps({name: globals()[name] for name in _settings_names}, default=str),\n                        encoding="utf-8")\n    _pending.replace(_settings_path)\nstep2_mode = "Full" if STEP2_TEST_FULL_RUN else "Pilot"\n\n\ndef step2_od_hash(od_id):\n    return step2_sha256(str(od_id).encode("utf-8")).hexdigest()\n\ndef step2_is_holdout(od_id):\n    return int(step2_od_hash(od_id)[:8], 16) % 5 == 0\n\nselect_screening_arm("Baseline")\n')
+    _tokyo_cbd_run_block('Step 4A restart · Drive and run settings', '# ============================================================\n# COLAB SETUP A — INSTALL PACKAGES AND MOUNT GOOGLE DRIVE\n# ============================================================\nimport os\nimport warnings\n\nwarnings.filterwarnings("ignore", category=DeprecationWarning)\nwarnings.filterwarnings("ignore", category=PendingDeprecationWarning)\nwarnings.filterwarnings("ignore", category=FutureWarning,\n                        message=r".*(?:deprecat|will be removed|scheduled for removal).*")\n# Child Python processes inherit the same category filters.\ndeprecation_filters = [\n    "ignore::DeprecationWarning", "ignore::PendingDeprecationWarning",\n]\nexisting_filters = os.environ.get("PYTHONWARNINGS", "").split(",")\nos.environ["PYTHONWARNINGS"] = ",".join(dict.fromkeys(\n    item for item in [*existing_filters, *deprecation_filters] if item\n))\nimport importlib.util\nimport subprocess\nimport sys\nfrom pathlib import Path\nfrom google.colab import drive\n\nPACKAGE_SPECS = {\n    "pandas": "pandas",\n    "numpy": "numpy",\n    "scipy": "scipy",\n    "pyarrow": "pyarrow",\n}\n\nmissing = [spec for module, spec in PACKAGE_SPECS.items() if importlib.util.find_spec(module) is None]\nif missing:\n    print("Installing missing packages:", missing)\n    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])\nelse:\n    print("All required packages are already installed.")\n\n# Reuse an existing Drive mount when available.\ncandidates = [Path("/content/drive"), Path("/content/phd_google_drive")]\nDRIVE_MOUNTPOINT = next(\n    (p for p in candidates if os.path.ismount(p) and (p / "MyDrive").is_dir()),\n    None,\n)\n\nif DRIVE_MOUNTPOINT is None:\n    DRIVE_MOUNTPOINT = candidates[0]\n    attempt = 0\n\n    # An occupied mountpoint caused the previous Colab error.\n    # Choose another path without deleting or moving existing files.\n    while DRIVE_MOUNTPOINT.is_symlink() or (\n        DRIVE_MOUNTPOINT.exists()\n        and (not DRIVE_MOUNTPOINT.is_dir() or any(DRIVE_MOUNTPOINT.iterdir()))\n    ):\n        attempt += 1\n        suffix = "" if attempt == 1 else f"_{attempt}"\n        DRIVE_MOUNTPOINT = Path(f"/content/phd_google_drive{suffix}")\n\n    drive.mount(str(DRIVE_MOUNTPOINT))\nelse:\n    print(f"Google Drive already mounted: {DRIVE_MOUNTPOINT}")\n\nROOT = DRIVE_MOUNTPOINT / "MyDrive" / "PhDStage1Colab"\nBASE_DIR = ROOT\n\nprint(f"Drive mount: {DRIVE_MOUNTPOINT}")\nprint(f"Project: {ROOT}")\nprint(f"Project folder exists: {ROOT.is_dir()}")\n\n# STEP 2A.0 — TEST CONFIGURATION\n# Run this cell first. Run 2A.1 onward again when changing modes.\nSTEP2_TEST_FULL_RUN = True     # Set False for an optional reduced screening/journey pilot.\nSTEP2_USE_RL4CO = True          # False: original screening order in a separate folder.\nSTEP2_PILOT_OD_PAIRS = 6\nSTEP2_ROAD_REQUEST_BUDGET = 32  # Per OD and road operating period.\nSTEP2_PT_REQUEST_BUDGET = 32     # Per OD and PT departure window.\nSTEP3_EXPANSION_BUDGET = 256    # Per cohort, for both beam rankings.\nSTEP3_BENCHMARK_COHORTS = 96  # Held-out cohorts in the paired Step 3 benchmark.\nPILOT_TRAIN_EPOCHS = 8\nfor name in ("STEP2_ROAD_REQUEST_BUDGET", "STEP2_PT_REQUEST_BUDGET",\n             "STEP3_EXPANSION_BUDGET", "STEP3_BENCHMARK_COHORTS", "PILOT_TRAIN_EPOCHS"):\n    if not isinstance(globals()[name], int) or globals()[name] <= 0:\n        raise ValueError(f"{name} must be a positive integer.")\n\nfrom hashlib import sha256 as step2_sha256\n\nSTEP2_TEST_PROJECT_ROOT = ROOT\nstep2_mode = "Full" if STEP2_TEST_FULL_RUN else "Pilot"\nfrom time import perf_counter as _screen_clock\n\nSCREENING_TIMES = {}\nSCREENING_ARMS = ("Baseline", "RL4CO")\nMODEL_DIM, MODEL_HEADS, MODEL_DROPOUT = 256, 8, 0.1\nMODEL_LR = 1e-4\nPOMO_STARTS = 4\nPOMO_SCORE_CHUNK = 128\nSTEP4_EXISTING_RUN = None  # Optional Step 4 root folder. None: 0. TestRL4CO/Step4 (full) or Step4Pilot.\nSTEP4_MODE = "full"  # "pilot" restricts Step 4 to eight OD–carrier groups per pool.\n\ndef select_screening_arm(arm):\n    global STEP2_USE_RL4CO, STEP2_TEST_FOLDER\n    if arm not in SCREENING_ARMS:\n        raise ValueError(f"Unknown screening arm: {arm}")\n    STEP2_USE_RL4CO = arm == "RL4CO"\n    STEP2_TEST_FOLDER = f"0. TestRL4CO/Step2{step2_mode}-{arm}-AttentionRollout"\n    print(f"[STEP 2] {step2_mode} / {arm}: {STEP2_TEST_PROJECT_ROOT / STEP2_TEST_FOLDER}")\n\n\n\n# Reuse an exact checkpoint identity. Published filenames keep their existing\n# locations; intermediate checkpoints for another identity are left in place.\ndef reuse_generated_output_slot(parent, relative, identity, *, prefix="", preserve_children=False, pointer=None):\n    import hashlib\n    import json\n    import re\n    from pathlib import Path\n\n    arm_root = (Path(STEP2_TEST_PROJECT_ROOT) / STEP2_TEST_FOLDER).resolve()\n    parent, relative = Path(parent), Path(relative)\n    if relative.is_absolute() or not relative.parts or ".." in relative.parts:\n        raise ValueError(f"Unexpected generated output path: {relative}")\n    if not parent.resolve().is_relative_to(arm_root):\n        raise ValueError(f"Output slot lies outside this screening arm: {parent}")\n    marker_name = ".rl4co-output-slot.json"\n    natural = parent / relative\n    pattern = "*/" * (len(relative.parts) - 1) + prefix + "*"\n\n    def valid_slot(path):\n        if path.is_symlink() or not path.resolve().is_relative_to(parent.resolve()):\n            return False\n        parts = path.relative_to(parent).parts\n        return len(parts) == len(relative.parts) and all(\n            re.fullmatch(r"[a-f0-9]{12,64}", part) for part in parts[:-1]\n        ) and bool(re.fullmatch(re.escape(prefix) + r"[a-f0-9]{12,64}", parts[-1]))\n\n    def signed_identity(path):\n        marker = path / marker_name\n        if not marker.is_file():\n            return None\n        try:\n            return json.loads(marker.read_text(encoding="utf-8"))["identity"]\n        except (OSError, ValueError, KeyError, TypeError):\n            return ""\n\n    def commit(path):\n        path.mkdir(parents=True, exist_ok=True)\n        pending = (path / marker_name).with_suffix(".tmp")\n        pending.write_text(json.dumps({"identity": identity}), encoding="utf-8")\n        pending.replace(path / marker_name)\n        return path\n\n    if not valid_slot(natural):\n        raise ValueError(f"Unsafe generated output slot: {natural}")\n    natural_identity = signed_identity(natural)\n    if natural_identity == identity:\n        return natural\n    # Older code could place a valid identity in a different directory. Find\n    # that exact match before making a new slot. A stale pointer cannot select it.\n    for candidate in sorted(parent.glob(pattern)):\n        if valid_slot(candidate) and candidate.is_dir() and signed_identity(candidate) == identity:\n            return candidate\n    if natural_identity is None and (not natural.exists() or natural.is_dir()):\n        # An unmarked legacy directory at the original hash path belongs to\n        # that hash. The native checkpoint reader still verifies its contents.\n        return commit(natural)\n    ordinal = 0\n    width = len(relative.name) - len(prefix)\n    while True:\n        label = hashlib.sha256(f"{identity}:{ordinal}".encode()).hexdigest()[:width]\n        candidate = natural.with_name(prefix + label)\n        if not valid_slot(candidate):\n            raise ValueError(f"Unsafe generated output slot: {candidate}")\n        if not candidate.exists():\n            return commit(candidate)\n        if signed_identity(candidate) == identity:\n            return candidate\n        ordinal += 1\n\n\n\n# Reconnect to the last explicitly selected notebook settings.\nfrom pathlib import Path\nimport json as _settings_json\n_settings_path = ROOT / "0. TestRL4CO" / ".rl4co-notebook-settings.json"\n_settings_names = (\n    "STEP2_TEST_FULL_RUN", "STEP2_PILOT_OD_PAIRS", "STEP2_ROAD_REQUEST_BUDGET",\n    "STEP2_PT_REQUEST_BUDGET", "STEP3_EXPANSION_BUDGET", "STEP3_BENCHMARK_COHORTS",\n    "PILOT_TRAIN_EPOCHS", "MODEL_DIM", "MODEL_HEADS", "MODEL_DROPOUT", "MODEL_LR",\n    "POMO_STARTS", "POMO_SCORE_CHUNK", "STEP4_EXISTING_RUN", "STEP4_MODE",\n)\nif globals().get("_RESTORE_RL4CO_SETTINGS", False):\n    if _settings_path.is_file():\n        _settings = _settings_json.loads(_settings_path.read_text(encoding="utf-8"))\n        globals().update({name: _settings[name] for name in _settings_names if name in _settings})\nelif ROOT.is_dir():\n    _settings_path.parent.mkdir(parents=True, exist_ok=True)\n    _pending = _settings_path.with_suffix(".tmp")\n    _pending.write_text(_settings_json.dumps({name: globals()[name] for name in _settings_names}, default=str),\n                        encoding="utf-8")\n    _pending.replace(_settings_path)\nstep2_mode = "Full" if STEP2_TEST_FULL_RUN else "Pilot"\n\n\ndef step2_od_hash(od_id):\n    return step2_sha256(str(od_id).encode("utf-8")).hexdigest()\n\ndef step2_is_holdout(od_id):\n    return int(step2_od_hash(od_id)[:8], 16) % 5 == 0\n\nselect_screening_arm("Baseline")\n')
     _RESTORE_RL4CO_SETTINGS = False
 
 def restore_step3_pools(project, screening_arms, scope, full):
@@ -87,7 +87,7 @@ def restore_step3_pools(project, screening_arms, scope, full):
             path = root / mode / manifest_name
             try:
                 saved = read_json(path)
-                if (saved.get("logic_version") != "V8_CBD_POMO256_OPERATING_PERIOD_AND_2M_RESOURCE_HANDOFF"
+                if (saved.get("logic_version") != "V9_GOSEND_COURIER_HUB_WALK_PT_RESERVE_MODE_NEUTRAL"
                         or saved.get("run_mode") != mode or saved.get("journey_search_policy", {}).get("method") != policy):
                     raise ValueError("saved pool uses different Step 3 settings")
                 signature = saved["run_signature"]
@@ -131,40 +131,21 @@ _expected_pools = {(screening, journey) for screening in SCREENING_ARMS for jour
 if set(globals().get("STEP3_POOLS", {})) != _expected_pools:
     STEP3_POOLS = restore_step3_pools(STEP2_TEST_PROJECT_ROOT, SCREENING_ARMS, step2_mode, STEP2_TEST_FULL_RUN)
     print(f"Step 4A restored {len(STEP3_POOLS)} saved Step 3 pools from Drive.")
-def previous_step4_directory(project, mode, explicit, signature):
+def step4_root_directory(project, mode, explicit):
     from pathlib import Path
-    import re
-
-    root = Path(project) / "0. TestRL4CO" / "Step4" / mode
+    # One Step 4 folder per mode: 0. TestRL4CO/Step4 (full) or 0. TestRL4CO/Step4Pilot.
+    # Inside it: <pool>/ for each of the four journey pools, Results/ for the combined
+    # tables and figures, and RunIndex.csv listing what each pool folder holds.
     if explicit is not None:
         selected = Path(explicit).resolve()
-        if not selected.is_relative_to(root.resolve()) or len(selected.relative_to(root.resolve()).parts) != 2:
-            raise ValueError(f"STEP4_EXISTING_RUN must be a run directory inside {root}")
         if not selected.is_dir():
             raise FileNotFoundError(selected)
         return selected
+    return Path(project) / "0. TestRL4CO" / ("Step4" if mode == "full" else "Step4Pilot")
 
-    # This is the export directory shown in the previous notebook for the full run.
-    if mode == "full":
-        notebook_run = root / "c5e7bed12a08030f52b0596d097ae4c44e7a343c77773a34397ae7234b2e6683" / "20261112-045355-235210"
-        if any((notebook_run / name).is_file() for name in ("run_configuration.json","benchmark.csv")):
-            if not notebook_run.resolve().is_relative_to(root.resolve()):
-                raise ValueError(f"Unexpected existing Step 4 path: {notebook_run}")
-            return notebook_run
-
-    # If the notebook used a different Drive copy, locate its latest legacy run.
-    candidates = [path.parent for path in root.glob("*/*/run_configuration.json")
-                  if re.fullmatch(r"[a-f0-9]{64}", path.parent.parent.name)
-                  and re.fullmatch(r"(?:[0-9]{8}-[0-9]{6}-[0-9]{6}|current)", path.parent.name)
-                  and path.parent.resolve().is_relative_to(root.resolve())]
-    if candidates:
-        return max(candidates, key=lambda p: (p.name != "current", p.name, (p/"run_configuration.json").stat().st_mtime_ns))
-    # A project without earlier Step 4 output needs one stable default path.
-    return root / signature / "current"
-
-STEP4_RUN_ROOT = previous_step4_directory(
-    STEP2_TEST_PROJECT_ROOT, STEP4_MODE, STEP4_EXISTING_RUN, STEP3_POOLS[("RL4CO","RL4CO")]["signature"])
-print(f"Step 4 original output folder: {STEP4_RUN_ROOT}")
+STEP4_RUN_ROOT = step4_root_directory(STEP2_TEST_PROJECT_ROOT, STEP4_MODE, STEP4_EXISTING_RUN)
+STEP4_RESULTS_DIR = STEP4_RUN_ROOT / "Results"
+print(f"Step 4 folder: {STEP4_RUN_ROOT}")
 
 STEP4_CONTEXTS = {}
 # Use the same passenger-path universe in all four pools so additional journey
@@ -221,6 +202,26 @@ def run_step4_stage(stage, source, *, only_missing=False, load_policy_only=False
         print(stage, *key, sep=" | ", flush=True)
         exec(compile(source, f"<Tokyo CBD Step {stage} {key}>", "exec"), context)
         STEP4_CONTEXTS[key] = (context, stage)
+    write_step4_run_index()
+
+def write_step4_run_index():
+    # RunIndex.csv: one row per pool with its folder, last finished stage and Step 3 source.
+    import datetime
+    import pandas as pd
+    rows = []
+    for key, (context, stage) in STEP4_CONTEXTS.items():
+        folder = context.get("output4")
+        configuration = None if folder is None else Path(folder) / "run_configuration.json"
+        rows.append(dict(
+            pool="-".join(key), last_stage=stage, folder="" if folder is None else str(folder),
+            step3_signature=STEP3_POOLS[key]["signature"], step3_manifest=STEP3_POOLS[key]["manifest"],
+            run_configuration_sha256=(hashlib.sha256(configuration.read_bytes()).hexdigest()
+                                      if configuration is not None and configuration.is_file() else ""),
+            updated_at=datetime.datetime.now().astimezone().isoformat(timespec="seconds")))
+    STEP4_RUN_ROOT.mkdir(parents=True, exist_ok=True)
+    pending = STEP4_RUN_ROOT / "RunIndex.csv.tmp"
+    pd.DataFrame(rows).to_csv(pending, index=False)
+    pending.replace(STEP4_RUN_ROOT / "RunIndex.csv")
 
 run_step4_stage('4A', '''
 # Step 4A — Full-run configuration, certified inputs and passenger survey
@@ -244,7 +245,6 @@ import torch
 
 MODE4 = STEP4_MODE  # Full by default; pilot keeps a smaller set of cohorts.
 PROJECT4 = Path(STEP2_TEST_PROJECT_ROOT)
-INPUT4 = PROJECT4 / "4. Output Data"
 SURVEY_ROOT4 = PROJECT4 / "2. PublicTransportationDataKanto"
 BUS_COUNTS4 = SURVEY_ROOT4 / "BusToeiDailyBoardings.csv"  # Optional: stop_id,daily_boardings
 PT_SERVICE4 = SURVEY_ROOT4 / "PTSegmentEmissions.csv"  # Optional: segment,passengers,service_kg
@@ -252,10 +252,16 @@ RATES4 = (0.01, 0.02, 0.05)
 SURVEY_YEAR4 = 2024
 BOARDING_SHARE4 = 0.50                # Applies only to counts combining boarding and alighting.
 SERVICE_HOURS4 = 18.0                 # Uniform daily boarding intensity across service hours.
+# ASSUMPTION (no source yet): passengers choose destinations with weight e^(-t / 30 min),
+# t = PT travel time. Sensitivity to run later: 15 / 30 / 60 min.
 DESTINATION_DECAY_MIN4 = 30.0
+# ASSUMPTION (no source yet): half of the boarders in a 30-min window at a stop are on
+# a compatible path and could carry a parcel. Sensitivity to run later.
+ELIGIBLE_BOARDER_SHARE4 = 0.50
 PT_KG_PER_PASSENGER_KM4 = {"TRAIN": 0.017, "BUS": 0.063}
 ROAD_KG_PER_VEHICLE_KM4 = {"TRUCK": 0.391, "VAN": 0.164}
-SEED4, EPOCHS4, COHORT_WINDOW4 = 2026, 8, 16
+SEED4, EPOCHS4, COHORT_WINDOW4 = 2026, 16, 16
+PRACTICE_CASES4 = (32, 8, 8)  # Step 4C practice cases: training / validation / test.
 MIP_SECONDS4 = 300
 DEVICE4 = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 EPS4 = 1e-6
@@ -297,10 +303,19 @@ for name4 in ("routes", "pt_segments", "legs"):
     entry4 = source4[name4]
     require4(digest4(entry4["path"]) == entry4["sha256"], f"Changed Step 2M source: {name4}")
 POOL_LABEL4 = "-".join(POOL_KEY4)
-# The legacy run directory belongs to the original learned/learned pipeline.
-# The other three pools write only new comparison outputs under it.
-output4 = (STEP4_RUN_ROOT if POOL_KEY4 == ("RL4CO","RL4CO") else
-           STEP4_RUN_ROOT / "comparison_pools" / POOL_LABEL4)
+# One folder per journey pool: Step4/<pool>/. If it holds results built from another
+# Step 3 pool or Step 4 mode, move it to Step4/Superseded/ first (nothing is deleted),
+# so old and new files never mix.
+output4 = STEP4_RUN_ROOT / POOL_LABEL4
+previous_configuration4 = output4 / "run_configuration.json"
+if previous_configuration4.is_file():
+    previous4 = json4(previous_configuration4)
+    if previous4.get("source_signature") != manifest4["run_signature"] or previous4.get("mode") != MODE4:
+        superseded4 = STEP4_RUN_ROOT / "Superseded" / f"{POOL_LABEL4}-{str(previous4.get('source_signature'))[:16]}"
+        require4(not superseded4.exists(), f"{superseded4} already exists. Nothing was moved.")
+        superseded4.parent.mkdir(parents=True, exist_ok=True)
+        output4.rename(superseded4)
+        print(f"[STEP 4] Earlier {POOL_LABEL4} results moved to {superseded4}", flush=True)
 output4.mkdir(parents=True, exist_ok=True)
 
 tables4 = {name: pd.read_parquet(manifest4["outputs"][name]) for name in
@@ -353,8 +368,6 @@ def locate4(name, feed=None, optional=False):
 
 def rail_stops4(feed):
     prepared = source_project4 / STEP2_TEST_FOLDER / "Step2BGTFS" / f"{feed}.zip"
-    if not prepared.is_file():
-        prepared = INPUT4 / "Step2BGTFS" / f"{feed}.zip"
     archive = prepared if prepared.is_file() else locate4(f"{feed}.zip", feed, optional=True)
     if archive is not None:
         survey_inputs4[str(archive)] = digest4(archive)
@@ -578,10 +591,13 @@ for path4 in (BUS_COUNTS4, PT_SERVICE4):
 configuration4 = dict(
     mode=MODE4, source_signature=manifest4["run_signature"], survey_inputs=survey_inputs4,
     survey_year=SURVEY_YEAR4, boarding_fraction=BOARDING_SHARE4, service_hours=SERVICE_HOURS4,
-    destination_decay_minutes=DESTINATION_DECAY_MIN4, participation=RATES4, parcels_per_participant=1,
+    destination_decay_minutes=DESTINATION_DECAY_MIN4, eligible_boarder_share=ELIGIBLE_BOARDER_SHARE4,
+    assumptions_without_source=["destination_decay_minutes", "eligible_boarder_share"],
+    participation=RATES4, parcels_per_participant=1, practice_cases=PRACTICE_CASES4,
     pt_kg_per_passenger_km=PT_KG_PER_PASSENGER_KM4, road_kg_per_vehicle_km=ROAD_KG_PER_VEHICLE_KM4,
     seed=SEED4, epochs=EPOCHS4, cohort_window=COHORT_WINDOW4, mip_seconds=MIP_SECONDS4,
-    supply_logic="P1_HALF_UP_P2_BUS_STOPS_WEIGHTS_ARRIVAL_CAP_V1")  # New value = no reuse of older 4C training.
+    supply_logic="P1_MODE_TOTAL_LARGEST_REMAINDER_P2_BUS_STOPS_WEIGHTS_ARRIVAL_CAP_ONBOARD_CEIL_V2",
+    hub_pudo_walk_carried_by=manifest4.get("parameters", {}).get("hub_pudo_walk_carried_by"))  # New value = no reuse of older 4C training.
 configuration_file4 = output4 / "run_configuration.json"
 configuration_text4 = json.dumps(configuration4, indent=2)
 legacy_policy4 = output4 / "policy.pt"
