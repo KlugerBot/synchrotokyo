@@ -101,7 +101,7 @@ STEP2_TEST_FULL_RUN = True     # Set False for an optional reduced screening/jou
 STEP2_USE_RL4CO = True          # False: original screening order in a separate folder.
 STEP2_PILOT_OD_PAIRS = 6
 STEP2_ROAD_REQUEST_BUDGET = 32  # Per OD and road operating period.
-STEP2_PT_REQUEST_BUDGET = 8     # Per OD and PT departure window.
+STEP2_PT_REQUEST_BUDGET = 32    # Per OD and PT departure window (main run; tight budgets are a separate benchmark).
 STEP3_EXPANSION_BUDGET = 256    # Per cohort, for both beam rankings.
 STEP3_BENCHMARK_COHORTS = 24
 PILOT_TRAIN_EPOCHS = 8
@@ -281,8 +281,8 @@ OSM_DOWNLOAD_URL = (
 SAVE_ROAD_GEOMETRY = False
 
 NEAREST_PT_STOPS_PER_MODE = 1
-MAX_PT_ACCESS_DISTANCE_M = 350
-WALK_SPEED_KMPH = 4.5
+MAX_PT_ACCESS_DISTANCE_M = 500  # Harmonised with Step 2A facility access and the Step 3 hub-PUDO walk.
+WALK_SPEED_KMPH = 4.7  # Murtagh et al. (2021), Sports Medicine 51, 125-141; same speed in every step.
 
 PUDO_INPUT_FILENAME = "2. PUDOClustersGroupingListRev.csv"
 HUB_INPUT_FILENAME = "7. GAAfterTaguchiRev.csv"
@@ -2874,7 +2874,7 @@ ENFORCE_EXPECTED_DEMAND_COUNTS = True
 
 WALKING_SPEED_KMH = 4.7
 MAX_CONTINUOUS_WALK_MIN = 10.0
-MAX_PT_ACCESS_DISTANCE_M = 350.0
+MAX_PT_ACCESS_DISTANCE_M = 500.0  # Harmonised with Step 1 and the Step 3 hub-PUDO walk.
 MAX_TRAIN_STATIONS_PER_FACILITY = 2
 MAX_BUS_STOPS_PER_FACILITY = 3
 BOARDING_BUFFER_MIN = 1.0
@@ -4356,7 +4356,7 @@ def main():
     mapped_pudo_count = int(mapping_required.node_type.eq("pudo_locker").sum())
     audit("MAPPING", "pudo_exact_cluster_mapping_count", int(mapping["exact_cluster_match"].sum()), mapped_pudo_count,
           int(mapping["exact_cluster_match"].sum()) == mapped_pudo_count)
-    audit("ACCESS", "radius_compliance", len(access), "ALL <=350 m",
+    audit("ACCESS", "radius_compliance", len(access), "ALL <=500 m",
           bool(access["distance_m"].le(MAX_PT_ACCESS_DISTANCE_M).all()))
     for mode, limit in ( ("train", MAX_TRAIN_STATIONS_PER_FACILITY), ("bus", MAX_BUS_STOPS_PER_FACILITY), ):
         maximum = int(access.loc[access["pt_mode"].eq(mode)].groupby(
@@ -4473,7 +4473,7 @@ def main():
     print("Van size:                   length 3.395 m; width 1.475 m; height 1.890 m")
     print("Vehicle/time road access:   POLICY RECORDED; DOWNSTREAM ENFORCEMENT PENDING")
     print("Walking:                    4.7 km/h; 10 min per continuous leg; no total cap")
-    print("Facility access:            350 m radius; up to 2 stations and 3 bus stops")
+    print("Facility access:            500 m radius; up to 2 stations and 3 bus stops")
     print(f"Step 2 screening scope:     {rl4co_scope['mode']} ({len(od):,} of {full_od_count:,} CBD OD pairs)")
     print("Routing policy enforcement: PENDING REVISED DOWNSTREAM STEPS")
     print(f"Runtime:                    {(perf_counter() - started) / 60:.2f} min")
@@ -19105,7 +19105,7 @@ for _screening_arm in SCREENING_ARMS:
 # shortest pedestrian path, genuine PT rides, or walking-leg geometry.
 #
 # ACTUAL FACILITY ACCESS (carried forward, verified in physical routing):
-# 350 m straight-line radius, up to 2 station groups and 3 bus stops;
+# 500 m straight-line radius, up to 2 station groups and 3 bus stops;
 # intermediate transfers are not subject to that facility radius.
 # 100 m OD co-location exclusion, >=1 min valid PT matrix time, 2 min
 # advantage over valid direct walking used as PRIORITY indicators only.
@@ -19379,7 +19379,7 @@ def e_policy(data):
     e_require(w["speed_km_h"] == E_WALK_KMH and w["max_continuous_leg_minutes"] == E_WALK_LEG_MIN
         and w["max_total_journey_walk_minutes"] is None and w["direct_walk_max_minutes"] == 10
         and w["handling_time_separate"] is True, "Walking policy differs from the agreed rules")
-    e_require(f["straight_line_radius_m"] == 350 and f["max_train_station_groups"] == 2 and f["max_bus_stops"] == 3,
+    e_require(f["straight_line_radius_m"] == 500 and f["max_train_station_groups"] == 2 and f["max_bus_stops"] == 3,
         "Facility PT access policy differs from the agreed rules")
     e_require(p["boarding_buffer_minutes"] == 1 and p["co_located_exclusion_radius_m"] == 100
         and p["departure_sampling_window_minutes"] == PT_DEPARTURE_TIME_WINDOW_MIN
@@ -19431,7 +19431,7 @@ def e_inputs(root, local):
     links = data["pt_access_links"]
     e_require(set(links.logistics_node_id.astype(str)).issubset(set(physical.node_id)), "PT access link references unknown facility")
     distance = pd.to_numeric(links.distance_m, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
-    e_require(np.isfinite(distance).all() and (distance>=0).all() and (distance<=350).all(), "Invalid facility PT radius")
+    e_require(np.isfinite(distance).all() and (distance>=0).all() and (distance<=500).all(), "Invalid facility PT radius")
     for mode, limit in (("train",2),("bus",3)):
         sub = links.loc[links.pt_mode.eq(mode)]
         counts = sub.groupby("logistics_node_id").pt_access_group_id.nunique() if "pt_access_group_id" in sub else sub.groupby("logistics_node_id").size()
@@ -19754,7 +19754,7 @@ def e_complete_rows(od, endpoints, links, transit, walk, slice_record, policy):
     output["departure_time_window_min"] = PT_DEPARTURE_TIME_WINDOW_MIN
     output["pt_matrix_id"] = ["PTM_"+sha256(f"{ident}||{slice_record['routing_window_id']}||STEP_2E".encode()).hexdigest()[:24].upper() for ident in output.od_id]
     output["arrival_cutoff_status"] = "ACTUAL_PHYSICAL_ITINERARY_AND_DEPARTURE_CHECK_PENDING"
-    output["facility_access_status"] = "350M_AND_SELECTED_STOPS_PRESERVED; PHYSICAL_PATH_VALIDATION_PENDING"
+    output["facility_access_status"] = "500M_AND_SELECTED_STOPS_PRESERVED; PHYSICAL_PATH_VALIDATION_PENDING"
     output["boarding_buffer_status"] = "NATIVE_60_SECOND_MINIMUM_BOARD_WAIT; NOT_ADDED_AGAIN"
     output["handling_time_status"] = "EXCLUDED_AND_MODELLED_SEPARATELY"
     e_require(len(output)==len(od) and output.od_id.is_unique,"OD-time rows lost or duplicated")
@@ -20475,7 +20475,7 @@ def e_build(root,monitor):
             "screened_batch_resume":True,"worker_count_inherited_from_road":False},
         "step2e_physical_expansion_required_for_all_od_time_rows":True,
         "step2e_pt_feasible_definition":"LEGACY SCREENING PRIORITY ONLY; NOT A CONFIRMED PHYSICAL PT JOURNEY",
-        "step2e_note":"All requested OD/time rows retained. PT versus WALK matrix times are aggregate priority indicators. Physical 350 m selected-stop access, minimum pedestrian distances, genuine rides, transfer geometry, boarding buffers, capacity-resource alternatives, same-pair road comparison and actual 17:00 arrival validation remain downstream. Shared physical capacities and original metadata unchanged."})
+        "step2e_note":"All requested OD/time rows retained. PT versus WALK matrix times are aggregate priority indicators. Physical 500 m selected-stop access, minimum pedestrian distances, genuine rides, transfer geometry, boarding buffers, capacity-resource alternatives, same-pair road comparison and actual 17:00 arrival validation remain downstream. Shared physical capacities and original metadata unchanged."})
     pd.to_pickle(result,local/E_MAIN_FILE)
     e_publish(local/E_MAIN_FILE,run_dir/E_MAIN_FILE)
     names.append(E_MAIN_FILE)
@@ -20594,7 +20594,7 @@ F_BUS_G_CO2_PER_PASSENGER_KM = 63.0
 
 # Walking: 4.7 km/h, DOI 10.1007/s40279-020-01351-3.
 # Maximum 10 minutes PER continuous walking leg; no total walking cap.
-# Facility access: selected PT facilities within 350 m straight-line radius;
+# Facility access: selected PT facilities within 500 m straight-line radius;
 # at most 2 station groups and 3 bus stops. Exact pedestrian paths remain 2G work.
 # One minute per boarding; handling separate. Actual journeys require genuine
 # PT, <=180 minutes and arrival by 17:00 Tokyo time. No aggregate hard rejection.
@@ -20778,7 +20778,7 @@ def f_context(data):
     w,p,a = policy["walking"],policy["pt"],policy["facility_pt_access"]
     f_require(w["speed_km_h"]==4.7 and w["max_continuous_leg_minutes"]==10
         and w["max_total_journey_walk_minutes"] is None and w["handling_time_separate"] is True, "Walking policy mismatch")
-    f_require(a["straight_line_radius_m"]==350 and a["max_train_station_groups"]==2 and a["max_bus_stops"]==3,
+    f_require(a["straight_line_radius_m"]==500 and a["max_train_station_groups"]==2 and a["max_bus_stops"]==3,
         "Facility access policy mismatch")
     f_require(p["boarding_buffer_minutes"]==1 and p["co_located_exclusion_radius_m"]==100
         and p["final_journey_search_ceiling_minutes"]==180, "PT policy mismatch")
@@ -20809,7 +20809,7 @@ def f_context(data):
     f_require(set(access.logistics_node_id).issubset(set(physical.node_id)) and access.pt_mode.isin(["train","bus"]).all(),"Unknown access facility/mode")
     f_require(not access.duplicated(["logistics_node_id","pt_mode","pt_access_group_id"]).any(),"Duplicate selected PT group")
     distance = pd.to_numeric(access.distance_m,errors="coerce").to_numpy(dtype=float,na_value=np.nan)
-    f_require(np.isfinite(distance).all() and (distance>=0).all() and (distance<=350).all(),"Invalid selected access radius")
+    f_require(np.isfinite(distance).all() and (distance>=0).all() and (distance<=500).all(),"Invalid selected access radius")
     access["distance_m"] = distance
     for mode,limit in (("train",2),("bus",3)):
         f_require(access.loc[access.pt_mode.eq(mode)].groupby("logistics_node_id").size().le(limit).all(),f"Too many {mode} alternatives")
@@ -20818,7 +20818,7 @@ def f_context(data):
         members = members.copy()
         f_ids(members,["logistics_node_id","pt_mode","pt_access_group_id","pt_stop_uid"])
         distances = pd.to_numeric(members.distance_m,errors="coerce").to_numpy(dtype=float,na_value=np.nan)
-        f_require(np.isfinite(distances).all() and (distances>=0).all() and (distances<=350).all(),"Invalid selected stop member distance")
+        f_require(np.isfinite(distances).all() and (distances>=0).all() and (distances<=500).all(),"Invalid selected stop member distance")
         groups = set(zip(access.logistics_node_id,access.pt_mode,access.pt_access_group_id))
         f_require(set(zip(members.logistics_node_id,members.pt_mode,members.pt_access_group_id)).issubset(groups),"Member of an unselected access group")
     summaries = {}
@@ -21800,7 +21800,7 @@ def f_build(root,monitor):
         "step2f_requires_downstream_revision":True,"step2f_required_downstream_contract":F_VERSION,
         "step2f_physical_routing_requirements":{"walking_speed_kmh":4.7,"walking_source":"doi:10.1007/s40279-020-01351-3",
             "shortest_distance_pedestrian_paths":True,"max_continuous_walk_minutes":10,"max_total_walk_minutes":None,
-            "direct_walk_max_minutes":10,"facility_pt_radius_m":350,"max_station_groups":2,"max_bus_stops":3,
+            "direct_walk_max_minutes":10,"facility_pt_radius_m":500,"max_station_groups":2,"max_bus_stops":3,
             "enforce_selected_stop_members":True,"snap_connectors_count_in_walking":True,"boarding_buffer_minutes":1,
             "handling_separate":True,"genuine_pt_ride_required":True,"max_journey_minutes":180,"arrival_cutoff":"17:00:00",
             "timezone":"Asia/Tokyo","max_boarded_rides":data["routing_policy"]["pt"]["max_boarded_rides"],
@@ -22112,7 +22112,7 @@ if __name__ == "__main__":
 # MATRIX BOUNDARY: native R5 matrices do NOT restrict access/egress to
 # each facility's selected stop list and do not return itinerary geometry.
 # This stage retains those lists, validates their source, and only ranks.
-# Selected 350 m / 2 station / 3 bus-stop access, shortest pedestrian paths,
+# Selected 500 m / 2 station / 3 bus-stop access, shortest pedestrian paths,
 # genuine rides, transfers, bus geography, actual <=180 min / 17:00 arrival,
 # exact GTFS trips and capacity alternatives MUST be checked in 2G-B/2H.
 # Missing/walk-equivalent results are kept in initial queues or reserves;
@@ -22324,7 +22324,7 @@ def ga_policy(data):
     ga_require(w["speed_km_h"] == GA_WALK_KMH and w["max_continuous_leg_minutes"] == GA_WALK_LEG_MIN
         and w["max_total_journey_walk_minutes"] is None and w["direct_walk_max_minutes"] == 10
         and w["handling_time_separate"] is True, "Walking policy differs from the agreed rules")
-    ga_require(f["straight_line_radius_m"] == 350 and f["max_train_station_groups"] == 2 and f["max_bus_stops"] == 3,
+    ga_require(f["straight_line_radius_m"] == 500 and f["max_train_station_groups"] == 2 and f["max_bus_stops"] == 3,
         "Facility PT access policy differs from the agreed rules")
     ga_require(p["boarding_buffer_minutes"] == 1 and p["co_located_exclusion_radius_m"] == 100
         and p["departure_sampling_window_minutes"] == GA_PT_WINDOW_MIN
@@ -22604,7 +22604,7 @@ def ga_f_context(data):
     w,p,a = policy["walking"],policy["pt"],policy["facility_pt_access"]
     ga_f_require(w["speed_km_h"]==4.7 and w["max_continuous_leg_minutes"]==10
         and w["max_total_journey_walk_minutes"] is None and w["handling_time_separate"] is True, "Walking policy mismatch")
-    ga_f_require(a["straight_line_radius_m"]==350 and a["max_train_station_groups"]==2 and a["max_bus_stops"]==3,
+    ga_f_require(a["straight_line_radius_m"]==500 and a["max_train_station_groups"]==2 and a["max_bus_stops"]==3,
         "Facility access policy mismatch")
     ga_f_require(p["boarding_buffer_minutes"]==1 and p["co_located_exclusion_radius_m"]==100
         and p["final_journey_search_ceiling_minutes"]==180, "PT policy mismatch")
@@ -22635,7 +22635,7 @@ def ga_f_context(data):
     ga_f_require(set(access.logistics_node_id).issubset(set(physical.node_id)) and access.pt_mode.isin(["train","bus"]).all(),"Unknown access facility/mode")
     ga_f_require(not access.duplicated(["logistics_node_id","pt_mode","pt_access_group_id"]).any(),"Duplicate selected PT group")
     distance = pd.to_numeric(access.distance_m,errors="coerce").to_numpy(dtype=float,na_value=np.nan)
-    ga_f_require(np.isfinite(distance).all() and (distance>=0).all() and (distance<=350).all(),"Invalid selected access radius")
+    ga_f_require(np.isfinite(distance).all() and (distance>=0).all() and (distance<=500).all(),"Invalid selected access radius")
     access["distance_m"] = distance
     for mode,limit in (("train",2),("bus",3)):
         ga_f_require(access.loc[access.pt_mode.eq(mode)].groupby("logistics_node_id").size().le(limit).all(),f"Too many {mode} alternatives")
@@ -22644,7 +22644,7 @@ def ga_f_context(data):
         members = members.copy()
         ga_f_ids(members,["logistics_node_id","pt_mode","pt_access_group_id","pt_stop_uid"])
         distances = pd.to_numeric(members.distance_m,errors="coerce").to_numpy(dtype=float,na_value=np.nan)
-        ga_f_require(np.isfinite(distances).all() and (distances>=0).all() and (distances<=350).all(),"Invalid selected stop member distance")
+        ga_f_require(np.isfinite(distances).all() and (distances>=0).all() and (distances<=500).all(),"Invalid selected stop member distance")
         groups = set(zip(access.logistics_node_id,access.pt_mode,access.pt_access_group_id))
         ga_f_require(set(zip(members.logistics_node_id,members.pt_mode,members.pt_access_group_id)).issubset(groups),"Member of an unselected access group")
     summaries = {}
@@ -24310,9 +24310,9 @@ if __name__ == "__main__":
 # distance including native snapping connectors, except the declared zero-time
 # proximity connections; <=10 min per remaining continuous
 # leg, no total-walking cap. Direct walking alone is not a PT itinerary.
-# Actual facilities use only their selected <=350 m PT stop members,
+# Actual facilities use only their selected <=500 m PT stop members,
 # up to 2 station groups / 3 bus stops. Intermediate transfers use their
-# own pedestrian paths, without the facility's 350 m rule.
+# own pedestrian paths, without the facility's 500 m rule.
 # Stop coordinates come from checksum-bound source GTFS, not R5 street
 # vertices. Unlinked native stops retain their IDs; pedestrian access is
 # checked separately. V4 does not reuse earlier 2G-B coordinate caches.
@@ -24558,7 +24558,7 @@ def gb_policy(data):
     gb_require(w["speed_km_h"] == GB_WALK_KMH and w["max_continuous_leg_minutes"] == GB_WALK_LEG_MIN
         and w["max_total_journey_walk_minutes"] is None and w["direct_walk_max_minutes"] == 10
         and w["handling_time_separate"] is True, "Walking policy differs from the agreed rules")
-    gb_require(f["straight_line_radius_m"] == 350 and f["max_train_station_groups"] == 2 and f["max_bus_stops"] == 3,
+    gb_require(f["straight_line_radius_m"] == 500 and f["max_train_station_groups"] == 2 and f["max_bus_stops"] == 3,
         "Facility PT access policy differs from the agreed rules")
     gb_require(p["boarding_buffer_minutes"] == 1 and p["co_located_exclusion_radius_m"] == 100
         and p["departure_sampling_window_minutes"] == GB_PT_WINDOW_MIN
@@ -24675,7 +24675,7 @@ def gb_f_context(data):
     w,p,a = policy["walking"],policy["pt"],policy["facility_pt_access"]
     gb_f_require(w["speed_km_h"]==4.7 and w["max_continuous_leg_minutes"]==10
         and w["max_total_journey_walk_minutes"] is None and w["handling_time_separate"] is True, "Walking policy mismatch")
-    gb_f_require(a["straight_line_radius_m"]==350 and a["max_train_station_groups"]==2 and a["max_bus_stops"]==3,
+    gb_f_require(a["straight_line_radius_m"]==500 and a["max_train_station_groups"]==2 and a["max_bus_stops"]==3,
         "Facility access policy mismatch")
     gb_f_require(p["boarding_buffer_minutes"]==1 and p["co_located_exclusion_radius_m"]==100
         and p["final_journey_search_ceiling_minutes"]==180, "PT policy mismatch")
@@ -24706,7 +24706,7 @@ def gb_f_context(data):
     gb_f_require(set(access.logistics_node_id).issubset(set(physical.node_id)) and access.pt_mode.isin(["train","bus"]).all(),"Unknown access facility/mode")
     gb_f_require(not access.duplicated(["logistics_node_id","pt_mode","pt_access_group_id"]).any(),"Duplicate selected PT group")
     distance = pd.to_numeric(access.distance_m,errors="coerce").to_numpy(dtype=float,na_value=np.nan)
-    gb_f_require(np.isfinite(distance).all() and (distance>=0).all() and (distance<=350).all(),"Invalid selected access radius")
+    gb_f_require(np.isfinite(distance).all() and (distance>=0).all() and (distance<=500).all(),"Invalid selected access radius")
     access["distance_m"] = distance
     for mode,limit in (("train",2),("bus",3)):
         gb_f_require(access.loc[access.pt_mode.eq(mode)].groupby("logistics_node_id").size().le(limit).all(),f"Too many {mode} alternatives")
@@ -24715,7 +24715,7 @@ def gb_f_context(data):
         members = members.copy()
         gb_f_ids(members,["logistics_node_id","pt_mode","pt_access_group_id","pt_stop_uid"])
         distances = pd.to_numeric(members.distance_m,errors="coerce").to_numpy(dtype=float,na_value=np.nan)
-        gb_f_require(np.isfinite(distances).all() and (distances>=0).all() and (distances<=350).all(),"Invalid selected stop member distance")
+        gb_f_require(np.isfinite(distances).all() and (distances>=0).all() and (distances<=500).all(),"Invalid selected stop member distance")
         groups = set(zip(access.logistics_node_id,access.pt_mode,access.pt_access_group_id))
         gb_f_require(set(zip(members.logistics_node_id,members.pt_mode,members.pt_access_group_id)).issubset(groups),"Member of an unselected access group")
     summaries = {}
@@ -26735,7 +26735,7 @@ class GBNative:
             gb_require(scoped in self.by_scoped,f"Selected GTFS stop absent from native network: {scoped}")
             stop=self.by_scoped[scoped];node=str(member.logistics_node_id)
             distance=float(gb_f_dist(float(physical.loc[node,"latitude"]),float(physical.loc[node,"longitude"]),stop["latitude"],stop["longitude"]))
-            gb_require(distance<=350+0.02,f"Selected stop exceeds actual 350 m facility radius: {node}/{scoped}")
+            gb_require(distance<=500+0.02,f"Selected stop exceeds actual 500 m facility radius: {node}/{scoped}")
             self.facility_stops.setdefault(node,set()).add(stop["index"])
             self.facility_stop_modes.setdefault((node,stop["index"]),set()).add("BUS" if str(member.pt_mode)=="bus" else "TRAIN")
             self.stop_binding.append({"physical_node_id":node,"pt_stop_uid":str(member.pt_stop_uid),"source_feed":feed,"source_stop_id":source_id,
@@ -30329,7 +30329,7 @@ RGR_GB_SOURCE = (
     '    w,p,a = policy["walking"],policy["pt"],policy["facility_pt_access"]\\n'
     '    gb_f_require(w["speed_km_h"]==4.7 and w["max_continuous_leg_minutes"]==10\\n'
     '        and w["max_total_journey_walk_minutes"] is None and w["handling_time_separate"] is True, "Walking policy mismatch")\\n'
-    '    gb_f_require(a["straight_line_radius_m"]==350 and a["max_train_station_groups"]==2 and a["max_bus_stops"]==3,\\n'
+    '    gb_f_require(a["straight_line_radius_m"]==500 and a["max_train_station_groups"]==2 and a["max_bus_stops"]==3,\\n'
     '        "Facility access policy mismatch")\\n'
     '    gb_f_require(p["boarding_buffer_minutes"]==1 and p["co_located_exclusion_radius_m"]==100\\n'
     '        and p["final_journey_search_ceiling_minutes"]==180, "PT policy mismatch")\\n'
@@ -30360,7 +30360,7 @@ RGR_GB_SOURCE = (
     '    gb_f_require(set(access.logistics_node_id).issubset(set(physical.node_id)) and access.pt_mode.isin(["train","bus"]).all(),"Unknown access facility/mode")\\n'
     '    gb_f_require(not access.duplicated(["logistics_node_id","pt_mode","pt_access_group_id"]).any(),"Duplicate selected PT group")\\n'
     '    distance = pd.to_numeric(access.distance_m,errors="coerce").to_numpy(dtype=float,na_value=np.nan)\\n'
-    '    gb_f_require(np.isfinite(distance).all() and (distance>=0).all() and (distance<=350).all(),"Invalid selected access radius")\\n'
+    '    gb_f_require(np.isfinite(distance).all() and (distance>=0).all() and (distance<=500).all(),"Invalid selected access radius")\\n'
     '    access["distance_m"] = distance\\n'
     '    for mode,limit in (("train",2),("bus",3)):\\n'
     '        gb_f_require(access.loc[access.pt_mode.eq(mode)].groupby("logistics_node_id").size().le(limit).all(),f"Too many {mode} alternatives")\\n'
@@ -30369,7 +30369,7 @@ RGR_GB_SOURCE = (
     '        members = members.copy()\\n'
     '        gb_f_ids(members,["logistics_node_id","pt_mode","pt_access_group_id","pt_stop_uid"])\\n'
     '        distances = pd.to_numeric(members.distance_m,errors="coerce").to_numpy(dtype=float,na_value=np.nan)\\n'
-    '        gb_f_require(np.isfinite(distances).all() and (distances>=0).all() and (distances<=350).all(),"Invalid selected stop member distance")\\n'
+    '        gb_f_require(np.isfinite(distances).all() and (distances>=0).all() and (distances<=500).all(),"Invalid selected stop member distance")\\n'
     '        groups = set(zip(access.logistics_node_id,access.pt_mode,access.pt_access_group_id))\\n'
     '        gb_f_require(set(zip(members.logistics_node_id,members.pt_mode,members.pt_access_group_id)).issubset(groups),"Member of an unselected access group")\\n'
     '    summaries = {}\\n'

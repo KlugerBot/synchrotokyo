@@ -1,0 +1,65 @@
+# STEP 0 - Clean slate. New cell; run it once before Step 1, then restart the Colab session.
+# Deletes every pipeline output so Steps 1-4 rebuild from scratch. Raw inputs are never touched.
+
+import os
+import shutil
+from pathlib import Path
+
+CONFIRM_DELETE = False  # False: only list what would be deleted. True: delete.
+
+if not Path("/content/drive/MyDrive").is_dir():
+    from google.colab import drive
+    drive.mount("/content/drive")
+
+ROOT = Path("/content/drive/MyDrive/PhDStage1Colab")
+# Pipeline outputs. Step 1 recreates 0. TestRL4CO; 4. Output Data is no longer used.
+DELETE = ["0. TestRL4CO", "4. Output Data"]
+# Inputs the pipeline reads. These stay.
+KEEP = ["0. TokyoBoundary", "1. OSM", "2. PublicTransportationDataKanto", "3. DataForParcels",
+        "TokyoMetro", "JREast", "ToeiLine", "BusToei"]
+
+
+def folder_size(path):
+    files, size = 0, 0
+    for folder, _, names in os.walk(path):
+        for name in names:
+            try:
+                size += (Path(folder) / name).stat().st_size
+                files += 1
+            except OSError:
+                pass
+    return files, size
+
+
+if not ROOT.is_dir():
+    raise FileNotFoundError(f"Project folder not found: {ROOT}")
+print(f"Project: {ROOT}")
+print("Kept (inputs):")
+for name in KEEP:
+    status = "found  " if (ROOT / name).exists() else "missing"
+    print(f"  {status} {name}")
+
+print("To delete (pipeline outputs):")
+targets = []
+for name in DELETE:
+    path = ROOT / name
+    # Only these exact folders directly inside the project can be deleted.
+    if path.is_symlink() or path.parent.resolve() != ROOT.resolve():
+        raise RuntimeError(f"Unexpected location; nothing was deleted: {path}")
+    if path.exists():
+        files, size = folder_size(path)
+        print(f"  {name}: {files:,} files, {size / 1024**3:.2f} GB")
+        targets.append(path)
+    else:
+        print(f"  {name}: already absent")
+
+if not CONFIRM_DELETE:
+    print("Nothing deleted. Set CONFIRM_DELETE = True and run this cell again.")
+else:
+    for path in targets:
+        print(f"Deleting {path} ...", flush=True)
+        shutil.rmtree(path)
+        if path.exists():
+            raise RuntimeError(f"Could not fully delete {path}. Run this cell again to finish.")
+    print("Clean slate ready.")
+    print("Next: Runtime > Restart session (clears results held in memory), then run Step 1.")
