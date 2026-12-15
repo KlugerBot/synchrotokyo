@@ -1,4 +1,4 @@
-# STEP3 - full cell copied from docs/RevRL4COCODE.txt, lines 57722-64827.
+# STEP3 - full cell copied from docs/RevRL4COCODE.txt, lines 57722-64924.
 # Replace the whole STEP3 cell in Colab with this code.
 
 # Step 3. Rebuild each beam ranking against each independently certified Step 2 pool.
@@ -54,7 +54,7 @@ if not all(name in globals() for name in (
         filename = "<Tokyo CBD " + label + ">"
         linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
         exec(compile(source, filename, "exec", dont_inherit=True), globals())
-    _tokyo_cbd_run_block('Step 3 restart · Drive and run settings', '# ============================================================\n# COLAB SETUP A — INSTALL PACKAGES AND MOUNT GOOGLE DRIVE\n# ============================================================\nimport os\nimport warnings\n\nwarnings.filterwarnings("ignore", category=DeprecationWarning)\nwarnings.filterwarnings("ignore", category=PendingDeprecationWarning)\nwarnings.filterwarnings("ignore", category=FutureWarning,\n                        message=r".*(?:deprecat|will be removed|scheduled for removal).*")\n# Child Python processes inherit the same category filters.\ndeprecation_filters = [\n    "ignore::DeprecationWarning", "ignore::PendingDeprecationWarning",\n]\nexisting_filters = os.environ.get("PYTHONWARNINGS", "").split(",")\nos.environ["PYTHONWARNINGS"] = ",".join(dict.fromkeys(\n    item for item in [*existing_filters, *deprecation_filters] if item\n))\nimport importlib.util\nimport subprocess\nimport sys\nfrom pathlib import Path\nfrom google.colab import drive\n\nPACKAGE_SPECS = {\n    "pandas": "pandas",\n    "numpy": "numpy",\n    "scipy": "scipy",\n    "pyarrow": "pyarrow",\n    "geopandas": "geopandas",\n    "shapely": "shapely",\n    "folium": "folium",\n    "r5py": "r5py",\n}\n\nmissing = [spec for module, spec in PACKAGE_SPECS.items() if importlib.util.find_spec(module) is None]\nif missing:\n    print("Installing missing packages:", missing)\n    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])\nelse:\n    print("All required packages are already installed.")\n\n# Reuse an existing Drive mount when available.\ncandidates = [Path("/content/drive"), Path("/content/phd_google_drive")]\nDRIVE_MOUNTPOINT = next(\n    (p for p in candidates if os.path.ismount(p) and (p / "MyDrive").is_dir()),\n    None,\n)\n\nif DRIVE_MOUNTPOINT is None:\n    DRIVE_MOUNTPOINT = candidates[0]\n    attempt = 0\n\n    # An occupied mountpoint caused the previous Colab error.\n    # Choose another path without deleting or moving existing files.\n    while DRIVE_MOUNTPOINT.is_symlink() or (\n        DRIVE_MOUNTPOINT.exists()\n        and (not DRIVE_MOUNTPOINT.is_dir() or any(DRIVE_MOUNTPOINT.iterdir()))\n    ):\n        attempt += 1\n        suffix = "" if attempt == 1 else f"_{attempt}"\n        DRIVE_MOUNTPOINT = Path(f"/content/phd_google_drive{suffix}")\n\n    drive.mount(str(DRIVE_MOUNTPOINT))\nelse:\n    print(f"Google Drive already mounted: {DRIVE_MOUNTPOINT}")\n\nROOT = DRIVE_MOUNTPOINT / "MyDrive" / "PhDStage1Colab"\nBASE_DIR = ROOT\n\nprint(f"Drive mount: {DRIVE_MOUNTPOINT}")\nprint(f"Project: {ROOT}")\nprint(f"Project folder exists: {ROOT.is_dir()}")\n\n# STEP 2A.0 — TEST CONFIGURATION\n# Run this cell first. Run 2A.1 onward again when changing modes.\nSTEP2_TEST_FULL_RUN = True     # Set False for an optional reduced screening/journey pilot.\nSTEP2_USE_RL4CO = True          # False: original screening order in a separate folder.\nSTEP2_PILOT_OD_PAIRS = 6\nSTEP2_ROAD_REQUEST_BUDGET = 32  # Per OD and road operating period.\nSTEP2_PT_REQUEST_BUDGET = 32     # Per OD and PT departure window.\nSTEP3_EXPANSION_BUDGET = 256    # Per cohort, for both beam rankings.\nSTEP3_BENCHMARK_COHORTS = 24\nPILOT_TRAIN_EPOCHS = 8\nfor name in ("STEP2_ROAD_REQUEST_BUDGET", "STEP2_PT_REQUEST_BUDGET",\n             "STEP3_EXPANSION_BUDGET", "STEP3_BENCHMARK_COHORTS", "PILOT_TRAIN_EPOCHS"):\n    if not isinstance(globals()[name], int) or globals()[name] <= 0:\n        raise ValueError(f"{name} must be a positive integer.")\n\nfrom hashlib import sha256 as step2_sha256\n\nSTEP2_TEST_PROJECT_ROOT = ROOT\nstep2_mode = "Full" if STEP2_TEST_FULL_RUN else "Pilot"\nfrom time import perf_counter as _screen_clock\n\nSCREENING_TIMES = {}\nSCREENING_ARMS = ("Baseline", "RL4CO")\nMODEL_DIM, MODEL_HEADS, MODEL_DROPOUT = 256, 8, 0.1\nMODEL_LR = 1e-4\nPOMO_STARTS = 4\nPOMO_SCORE_CHUNK = 128\nSTEP4_EXISTING_RUN = None  # Optional exact existing Step 4 run folder.\nSTEP4_MODE = "full"  # "pilot" restricts Step 4 to eight OD–carrier groups per pool.\n\ndef select_screening_arm(arm):\n    global STEP2_USE_RL4CO, STEP2_TEST_FOLDER\n    if arm not in SCREENING_ARMS:\n        raise ValueError(f"Unknown screening arm: {arm}")\n    STEP2_USE_RL4CO = arm == "RL4CO"\n    STEP2_TEST_FOLDER = f"0. TestRL4CO/Step2{step2_mode}-{arm}-AttentionRollout"\n    print(f"[STEP 2] {step2_mode} / {arm}: {STEP2_TEST_PROJECT_ROOT / STEP2_TEST_FOLDER}")\n\n\n\n# Reuse an exact checkpoint identity. Published filenames keep their existing\n# locations; intermediate checkpoints for another identity are left in place.\ndef reuse_generated_output_slot(parent, relative, identity, *, prefix="", preserve_children=False, pointer=None):\n    import hashlib\n    import json\n    import re\n    from pathlib import Path\n\n    arm_root = (Path(STEP2_TEST_PROJECT_ROOT) / STEP2_TEST_FOLDER).resolve()\n    parent, relative = Path(parent), Path(relative)\n    if relative.is_absolute() or not relative.parts or ".." in relative.parts:\n        raise ValueError(f"Unexpected generated output path: {relative}")\n    if not parent.resolve().is_relative_to(arm_root):\n        raise ValueError(f"Output slot lies outside this screening arm: {parent}")\n    marker_name = ".rl4co-output-slot.json"\n    natural = parent / relative\n    pattern = "*/" * (len(relative.parts) - 1) + prefix + "*"\n\n    def valid_slot(path):\n        if path.is_symlink() or not path.resolve().is_relative_to(parent.resolve()):\n            return False\n        parts = path.relative_to(parent).parts\n        return len(parts) == len(relative.parts) and all(\n            re.fullmatch(r"[a-f0-9]{12,64}", part) for part in parts[:-1]\n        ) and bool(re.fullmatch(re.escape(prefix) + r"[a-f0-9]{12,64}", parts[-1]))\n\n    def signed_identity(path):\n        marker = path / marker_name\n        if not marker.is_file():\n            return None\n        try:\n            return json.loads(marker.read_text(encoding="utf-8"))["identity"]\n        except (OSError, ValueError, KeyError, TypeError):\n            return ""\n\n    def commit(path):\n        path.mkdir(parents=True, exist_ok=True)\n        pending = (path / marker_name).with_suffix(".tmp")\n        pending.write_text(json.dumps({"identity": identity}), encoding="utf-8")\n        pending.replace(path / marker_name)\n        return path\n\n    if not valid_slot(natural):\n        raise ValueError(f"Unsafe generated output slot: {natural}")\n    natural_identity = signed_identity(natural)\n    if natural_identity == identity:\n        return natural\n    # Older code could place a valid identity in a different directory. Find\n    # that exact match before making a new slot. A stale pointer cannot select it.\n    for candidate in sorted(parent.glob(pattern)):\n        if valid_slot(candidate) and candidate.is_dir() and signed_identity(candidate) == identity:\n            return candidate\n    if natural_identity is None and (not natural.exists() or natural.is_dir()):\n        # An unmarked legacy directory at the original hash path belongs to\n        # that hash. The native checkpoint reader still verifies its contents.\n        return commit(natural)\n    ordinal = 0\n    width = len(relative.name) - len(prefix)\n    while True:\n        label = hashlib.sha256(f"{identity}:{ordinal}".encode()).hexdigest()[:width]\n        candidate = natural.with_name(prefix + label)\n        if not valid_slot(candidate):\n            raise ValueError(f"Unsafe generated output slot: {candidate}")\n        if not candidate.exists():\n            return commit(candidate)\n        if signed_identity(candidate) == identity:\n            return candidate\n        ordinal += 1\n\n\n\n# Reconnect to the last explicitly selected notebook settings.\nfrom pathlib import Path\nimport json as _settings_json\n_settings_path = ROOT / "0. TestRL4CO" / ".rl4co-notebook-settings.json"\n_settings_names = (\n    "STEP2_TEST_FULL_RUN", "STEP2_PILOT_OD_PAIRS", "STEP2_ROAD_REQUEST_BUDGET",\n    "STEP2_PT_REQUEST_BUDGET", "STEP3_EXPANSION_BUDGET", "STEP3_BENCHMARK_COHORTS",\n    "PILOT_TRAIN_EPOCHS", "MODEL_DIM", "MODEL_HEADS", "MODEL_DROPOUT", "MODEL_LR",\n    "POMO_STARTS", "POMO_SCORE_CHUNK", "STEP4_EXISTING_RUN", "STEP4_MODE",\n)\nif globals().get("_RESTORE_RL4CO_SETTINGS", False):\n    if _settings_path.is_file():\n        _settings = _settings_json.loads(_settings_path.read_text(encoding="utf-8"))\n        globals().update({name: _settings[name] for name in _settings_names if name in _settings})\nelif ROOT.is_dir():\n    _settings_path.parent.mkdir(parents=True, exist_ok=True)\n    _pending = _settings_path.with_suffix(".tmp")\n    _pending.write_text(_settings_json.dumps({name: globals()[name] for name in _settings_names}, default=str),\n                        encoding="utf-8")\n    _pending.replace(_settings_path)\nstep2_mode = "Full" if STEP2_TEST_FULL_RUN else "Pilot"\n\n\ndef step2_od_hash(od_id):\n    return step2_sha256(str(od_id).encode("utf-8")).hexdigest()\n\ndef step2_is_holdout(od_id):\n    return int(step2_od_hash(od_id)[:8], 16) % 5 == 0\n\nselect_screening_arm("Baseline")\n')
+    _tokyo_cbd_run_block('Step 3 restart · Drive and run settings', '# ============================================================\n# COLAB SETUP A — INSTALL PACKAGES AND MOUNT GOOGLE DRIVE\n# ============================================================\nimport os\nimport warnings\n\nwarnings.filterwarnings("ignore", category=DeprecationWarning)\nwarnings.filterwarnings("ignore", category=PendingDeprecationWarning)\nwarnings.filterwarnings("ignore", category=FutureWarning,\n                        message=r".*(?:deprecat|will be removed|scheduled for removal).*")\n# Child Python processes inherit the same category filters.\ndeprecation_filters = [\n    "ignore::DeprecationWarning", "ignore::PendingDeprecationWarning",\n]\nexisting_filters = os.environ.get("PYTHONWARNINGS", "").split(",")\nos.environ["PYTHONWARNINGS"] = ",".join(dict.fromkeys(\n    item for item in [*existing_filters, *deprecation_filters] if item\n))\nimport importlib.util\nimport subprocess\nimport sys\nfrom pathlib import Path\nfrom google.colab import drive\n\nPACKAGE_SPECS = {\n    "pandas": "pandas",\n    "numpy": "numpy",\n    "scipy": "scipy",\n    "pyarrow": "pyarrow",\n    "geopandas": "geopandas",\n    "shapely": "shapely",\n    "folium": "folium",\n    "r5py": "r5py",\n}\n\nmissing = [spec for module, spec in PACKAGE_SPECS.items() if importlib.util.find_spec(module) is None]\nif missing:\n    print("Installing missing packages:", missing)\n    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])\nelse:\n    print("All required packages are already installed.")\n\n# Reuse an existing Drive mount when available.\ncandidates = [Path("/content/drive"), Path("/content/phd_google_drive")]\nDRIVE_MOUNTPOINT = next(\n    (p for p in candidates if os.path.ismount(p) and (p / "MyDrive").is_dir()),\n    None,\n)\n\nif DRIVE_MOUNTPOINT is None:\n    DRIVE_MOUNTPOINT = candidates[0]\n    attempt = 0\n\n    # An occupied mountpoint caused the previous Colab error.\n    # Choose another path without deleting or moving existing files.\n    while DRIVE_MOUNTPOINT.is_symlink() or (\n        DRIVE_MOUNTPOINT.exists()\n        and (not DRIVE_MOUNTPOINT.is_dir() or any(DRIVE_MOUNTPOINT.iterdir()))\n    ):\n        attempt += 1\n        suffix = "" if attempt == 1 else f"_{attempt}"\n        DRIVE_MOUNTPOINT = Path(f"/content/phd_google_drive{suffix}")\n\n    drive.mount(str(DRIVE_MOUNTPOINT))\nelse:\n    print(f"Google Drive already mounted: {DRIVE_MOUNTPOINT}")\n\nROOT = DRIVE_MOUNTPOINT / "MyDrive" / "PhDStage1Colab"\nBASE_DIR = ROOT\n\nprint(f"Drive mount: {DRIVE_MOUNTPOINT}")\nprint(f"Project: {ROOT}")\nprint(f"Project folder exists: {ROOT.is_dir()}")\n\n# STEP 2A.0 — TEST CONFIGURATION\n# Run this cell first. Run 2A.1 onward again when changing modes.\nSTEP2_TEST_FULL_RUN = True     # Set False for an optional reduced screening/journey pilot.\nSTEP2_USE_RL4CO = True          # False: original screening order in a separate folder.\nSTEP2_PILOT_OD_PAIRS = 6\nSTEP2_ROAD_REQUEST_BUDGET = 32  # Per OD and road operating period.\nSTEP2_PT_REQUEST_BUDGET = 32     # Per OD and PT departure window.\nSTEP3_EXPANSION_BUDGET = 256    # Per cohort, for both beam rankings.\nSTEP3_BENCHMARK_COHORTS = 96  # Held-out cohorts in the paired Step 3 benchmark.\nPILOT_TRAIN_EPOCHS = 8\nfor name in ("STEP2_ROAD_REQUEST_BUDGET", "STEP2_PT_REQUEST_BUDGET",\n             "STEP3_EXPANSION_BUDGET", "STEP3_BENCHMARK_COHORTS", "PILOT_TRAIN_EPOCHS"):\n    if not isinstance(globals()[name], int) or globals()[name] <= 0:\n        raise ValueError(f"{name} must be a positive integer.")\n\nfrom hashlib import sha256 as step2_sha256\n\nSTEP2_TEST_PROJECT_ROOT = ROOT\nstep2_mode = "Full" if STEP2_TEST_FULL_RUN else "Pilot"\nfrom time import perf_counter as _screen_clock\n\nSCREENING_TIMES = {}\nSCREENING_ARMS = ("Baseline", "RL4CO")\nMODEL_DIM, MODEL_HEADS, MODEL_DROPOUT = 256, 8, 0.1\nMODEL_LR = 1e-4\nPOMO_STARTS = 4\nPOMO_SCORE_CHUNK = 128\nSTEP4_EXISTING_RUN = None  # Optional Step 4 root folder. None: 0. TestRL4CO/Step4 (full) or Step4Pilot.\nSTEP4_MODE = "full"  # "pilot" restricts Step 4 to eight OD–carrier groups per pool.\n\ndef select_screening_arm(arm):\n    global STEP2_USE_RL4CO, STEP2_TEST_FOLDER\n    if arm not in SCREENING_ARMS:\n        raise ValueError(f"Unknown screening arm: {arm}")\n    STEP2_USE_RL4CO = arm == "RL4CO"\n    STEP2_TEST_FOLDER = f"0. TestRL4CO/Step2{step2_mode}-{arm}-AttentionRollout"\n    print(f"[STEP 2] {step2_mode} / {arm}: {STEP2_TEST_PROJECT_ROOT / STEP2_TEST_FOLDER}")\n\n\n\n# Reuse an exact checkpoint identity. Published filenames keep their existing\n# locations; intermediate checkpoints for another identity are left in place.\ndef reuse_generated_output_slot(parent, relative, identity, *, prefix="", preserve_children=False, pointer=None):\n    import hashlib\n    import json\n    import re\n    from pathlib import Path\n\n    arm_root = (Path(STEP2_TEST_PROJECT_ROOT) / STEP2_TEST_FOLDER).resolve()\n    parent, relative = Path(parent), Path(relative)\n    if relative.is_absolute() or not relative.parts or ".." in relative.parts:\n        raise ValueError(f"Unexpected generated output path: {relative}")\n    if not parent.resolve().is_relative_to(arm_root):\n        raise ValueError(f"Output slot lies outside this screening arm: {parent}")\n    marker_name = ".rl4co-output-slot.json"\n    natural = parent / relative\n    pattern = "*/" * (len(relative.parts) - 1) + prefix + "*"\n\n    def valid_slot(path):\n        if path.is_symlink() or not path.resolve().is_relative_to(parent.resolve()):\n            return False\n        parts = path.relative_to(parent).parts\n        return len(parts) == len(relative.parts) and all(\n            re.fullmatch(r"[a-f0-9]{12,64}", part) for part in parts[:-1]\n        ) and bool(re.fullmatch(re.escape(prefix) + r"[a-f0-9]{12,64}", parts[-1]))\n\n    def signed_identity(path):\n        marker = path / marker_name\n        if not marker.is_file():\n            return None\n        try:\n            return json.loads(marker.read_text(encoding="utf-8"))["identity"]\n        except (OSError, ValueError, KeyError, TypeError):\n            return ""\n\n    def commit(path):\n        path.mkdir(parents=True, exist_ok=True)\n        pending = (path / marker_name).with_suffix(".tmp")\n        pending.write_text(json.dumps({"identity": identity}), encoding="utf-8")\n        pending.replace(path / marker_name)\n        return path\n\n    if not valid_slot(natural):\n        raise ValueError(f"Unsafe generated output slot: {natural}")\n    natural_identity = signed_identity(natural)\n    if natural_identity == identity:\n        return natural\n    # Older code could place a valid identity in a different directory. Find\n    # that exact match before making a new slot. A stale pointer cannot select it.\n    for candidate in sorted(parent.glob(pattern)):\n        if valid_slot(candidate) and candidate.is_dir() and signed_identity(candidate) == identity:\n            return candidate\n    if natural_identity is None and (not natural.exists() or natural.is_dir()):\n        # An unmarked legacy directory at the original hash path belongs to\n        # that hash. The native checkpoint reader still verifies its contents.\n        return commit(natural)\n    ordinal = 0\n    width = len(relative.name) - len(prefix)\n    while True:\n        label = hashlib.sha256(f"{identity}:{ordinal}".encode()).hexdigest()[:width]\n        candidate = natural.with_name(prefix + label)\n        if not valid_slot(candidate):\n            raise ValueError(f"Unsafe generated output slot: {candidate}")\n        if not candidate.exists():\n            return commit(candidate)\n        if signed_identity(candidate) == identity:\n            return candidate\n        ordinal += 1\n\n\n\n# Reconnect to the last explicitly selected notebook settings.\nfrom pathlib import Path\nimport json as _settings_json\n_settings_path = ROOT / "0. TestRL4CO" / ".rl4co-notebook-settings.json"\n_settings_names = (\n    "STEP2_TEST_FULL_RUN", "STEP2_PILOT_OD_PAIRS", "STEP2_ROAD_REQUEST_BUDGET",\n    "STEP2_PT_REQUEST_BUDGET", "STEP3_EXPANSION_BUDGET", "STEP3_BENCHMARK_COHORTS",\n    "PILOT_TRAIN_EPOCHS", "MODEL_DIM", "MODEL_HEADS", "MODEL_DROPOUT", "MODEL_LR",\n    "POMO_STARTS", "POMO_SCORE_CHUNK", "STEP4_EXISTING_RUN", "STEP4_MODE",\n)\nif globals().get("_RESTORE_RL4CO_SETTINGS", False):\n    if _settings_path.is_file():\n        _settings = _settings_json.loads(_settings_path.read_text(encoding="utf-8"))\n        globals().update({name: _settings[name] for name in _settings_names if name in _settings})\nelif ROOT.is_dir():\n    _settings_path.parent.mkdir(parents=True, exist_ok=True)\n    _pending = _settings_path.with_suffix(".tmp")\n    _pending.write_text(_settings_json.dumps({name: globals()[name] for name in _settings_names}, default=str),\n                        encoding="utf-8")\n    _pending.replace(_settings_path)\nstep2_mode = "Full" if STEP2_TEST_FULL_RUN else "Pilot"\n\n\ndef step2_od_hash(od_id):\n    return step2_sha256(str(od_id).encode("utf-8")).hexdigest()\n\ndef step2_is_holdout(od_id):\n    return int(step2_od_hash(od_id)[:8], 16) % 5 == 0\n\nselect_screening_arm("Baseline")\n')
     _RESTORE_RL4CO_SETTINGS = False
 
 # Check both saved Step 2C outputs before starting the four searches.
@@ -253,7 +253,8 @@ except Exception:
     pass
 
 BASE_DIR = Path(globals().get("STEP2_TEST_PROJECT_ROOT", Path("/content/drive/MyDrive") / PROJECT_FOLDER_NAME))
-OUTPUT_DATA_DIR = BASE_DIR / "4. Output Data"
+# Step 3 reads only this run's Step 2M route pool (main() resolves it). Nothing is
+# read from the old shared output folder.
 
 # Authoritative raw demand / logistics inputs.
 # The resolver searches common project locations and then the whole project.
@@ -261,19 +262,6 @@ OD_INPUT_FILENAME = "3. ODWithPopulationDensityRev.csv"
 UNIFORMED_NODES_FILENAME = "4. UniformedLSPandPUDONodes.csv"
 OFFICE_CLUSTERS_FILENAME = "2. OfficeClustersGroupingListRev.csv"
 PUDO_CLUSTERS_FILENAME = "2. PUDOClustersGroupingListRev.csv"
-
-# Existing Step 2A files are optional but preferred because they preserve the
-# exact cluster-to-physical-node mapping used to generate the Step 2 routes.
-STEP2A_DETAIL_DIR = OUTPUT_DATA_DIR / "Step2APhysicalRoutingInputs"
-PHYSICAL_NODES_PATH = STEP2A_DETAIL_DIR / "Step2APhysicalLogisticsNodes.csv"
-ENDPOINT_MAPPING_PATH = STEP2A_DETAIL_DIR / "Step2AEndpointFacilityMapping.csv"
-
-PT_ACCESS_LINKS_PATH = OUTPUT_DATA_DIR / "2. LogisticsPTAccessLinks.csv"
-
-STEP2M_DIR = OUTPUT_DATA_DIR / "Step2MFinalRouteGeneration"
-STEP2M_ROUTES_PATH = STEP2M_DIR / "Step2MFinalRoutes.csv"
-STEP2M_LEGS_PATH = STEP2M_DIR / "Step2MFinalRouteLegs.csv"
-STEP2M_PT_SEGMENTS_PATH = STEP2M_DIR / "Step2MFinalPTTripSegments.csv"
 
 STEP3_USE_RL4CO = _journey_arm == "RL4CO"
 STEP3_TRAIN_COHORTS = 96
@@ -375,10 +363,15 @@ PUDO_HANDLING_MIN = 15.0
 HUB_HANDLING_MIN = 40.0
 FINAL_PUDO_COLLECTION_MIN = 15.0
 
-# Approved nearby passenger Hub<->PUDO rule.
-NEARBY_WALK_MAX_NETWORK_DISTANCE_M = 300.0
+# Nearby Hub<->PUDO walk connector (Step 2 road distance used as walking distance).
+# GoSend rule: a passenger never collects a parcel at a hub. With "COURIER" the
+# carrier's own staff walk the parcel between the hub and a PUDO within 500 m, and
+# the passenger's job starts and ends at PUDOs. "PASSENGER" restores the old rule
+# (the passenger walks the parcel to or from the hub); use it only as a sensitivity run.
+HUB_PUDO_WALK_CARRIED_BY = "COURIER"
+NEARBY_WALK_MAX_NETWORK_DISTANCE_M = 500.0
 NEARBY_WALK_MAX_TIME_MIN = 10.0
-PASSENGER_WALK_SPEED_KMH = 4.8
+PASSENGER_WALK_SPEED_KMH = 4.7  # Walking speed used in every step (500 m = 6.4 min).
 MIN_NEARBY_WALK_DURATION_MIN = 1.0
 
 # Approved vehicle and PT capacities.
@@ -421,11 +414,20 @@ MAX_NO_DISPATCH_OPTIONS_PER_COHORT = 1
 MAX_EARLIEST_FIXED_OPTIONS_PER_DESTINATION = 3
 MAX_FLEXIBLE_EXPANSIONS_PER_STATE = 30
 BEAM_WIDTH_PER_DEPTH = 80
+# PT is encouraged, not prioritized. At every depth the beam keeps up to
+# BEAM_PT_RESERVE of its places for states that already carry the parcel on PT,
+# so the many road states cannot push every PT option out of the search.
+BEAM_PT_RESERVE = 20
+# Of the MAX_COMPLETE_JOURNEYS_PER_COHORT kept journeys, at most this many use PT.
+# Each hub-access type (A, B-only) keeps its best road journey and its best PT
+# journey when one exists; the other places go to the best journeys of either mode.
+MAX_PT_JOURNEYS_PER_COHORT = 3
 
-# Passenger custody rule:
-#   - at most one continuous custody block;
+# Passenger custody rule (GoSend style: one passenger carries one parcel from A to B
+# as a side job on their own trip):
+#   - at most one continuous custody block, so there is no handover between passengers;
 #   - at most one core PUDO-PUDO PT movement in that block;
-#   - optional nearby walk connector before and/or after that PT movement.
+#   - the passenger never collects a parcel at a hub (HUB_PUDO_WALK_CARRIED_BY above).
 MAX_PASSENGER_PT_COMPONENTS = 1
 
 CONVENTIONAL_ROUTE_TYPE = "CONVENTIONAL_ROAD"
@@ -452,15 +454,16 @@ ACTIVE_CARRIERS = {
 # Step 2 used demand only as an on/off flag (> 0), so its routes stay valid.
 # One factor per carrier = target total / Step 2A total. Each OD keeps its
 # current share of that carrier's total; no OD is added or removed.
+# Clean-slate run: P-pre now writes the OD file at 9,754 parcels/day, so the
+# Step 2A totals equal the targets and every factor is 1.0.
 CBD_DEMAND_BASIS = {
     "label": "WARD_PARCEL_V2_L4_WITHIN_3_WARDS",
     "source": "docs/wardparcelreasoning.md v2, Level 4 daily table, within-3 /day",
-    # Full 156-OD CBD totals in the current Step 2M pool (researchbaseidea.md P0:
-    # 1,001,935/day; Yamato 496,326 confirmed by the Step 3 run on 2026-12-14).
+    # CBD totals in the Step 2M pool built from the P-pre OD file (9,754/day).
     "step2a_full_scope_daily_totals": {
-        "YAMATO": 496_326.0,
-        "SAGAWA": 271_589.0,
-        "JPPOST": 234_020.0,
+        "YAMATO": 4_807.0,
+        "SAGAWA": 2_672.0,
+        "JPPOST": 2_275.0,
     },
     # Level 4 within-3-ward parcels/day per carrier.
     "target_daily_totals": {
@@ -649,7 +652,6 @@ def discover_project_file(filename: str) -> Path:
     """Find one named source file under the project without guessing its folder."""
 
     preferred = [
-        OUTPUT_DATA_DIR / filename,
         BASE_DIR / filename,
         BASE_DIR / "1. Input Data" / filename,
         BASE_DIR / "2. Input Data" / filename,
@@ -891,8 +893,13 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 
 # Authoritative CBD handoff; Step 3 prepares candidates/incidence, not allocation.
-STEP3_LOGIC_VERSION = "V8_CBD_POMO256_OPERATING_PERIOD_AND_2M_RESOURCE_HANDOFF"
-STEP2M_MANIFEST_PATH = STEP2M_DIR / "Step2MFinalRouteGeneration.pkl"
+# V9: GoSend-style crowdshipping rules (courier carries the hub<->PUDO walk, PT beam
+# reserve, at most 3 of 5 kept journeys on PT, mode-neutral ranker reward).
+STEP3_LOGIC_VERSION = "V9_GOSEND_COURIER_HUB_WALK_PT_RESERVE_MODE_NEUTRAL"
+STEP2M_MANIFEST_PATH = None  # main() sets this to the active Step 2M pool of this run.
+# Synthetic hub<->PUDO walk connectors (see HUB_PUDO_WALK_CARRIED_BY).
+SYNTHETIC_WALK_ROUTE_TYPES = ("SYNTHETIC_COURIER_WALK", "SYNTHETIC_PASSENGER_WALK")
+WALK_MOVEMENT_MODES = ("COURIER_WALK", "PASSENGER_WALK")
 S3_CONTEXT: dict[str, Any] = {"search_counts": defaultdict(int)}
 S3_WARDS = {"千代田区", "港区", "中央区"}
 S3_FEEDS = {"TokyoMetro", "JREast", "ToeiLine", "BusToei"}
@@ -1209,7 +1216,7 @@ def s3_enrich_movements(movements, routes):
     for field in fields:
         movements[field] = movements.source_route_candidate_id.map(lookup[field])
     # A synthetic connector inherits only support lineage, never its road certificate.
-    synthetic = movements.route_type.eq("SYNTHETIC_PASSENGER_WALK")
+    synthetic = movements.route_type.isin(SYNTHETIC_WALK_ROUTE_TYPES)
     for field in fields: movements.loc[synthetic, field] = pd.NA
     movements["nearby_walk_proxy_is_pedestrian_certified"] = False
     for row in movements.loc[movements.route_type.eq(CONVENTIONAL_ROUTE_TYPE)].itertuples(index=False):
@@ -1235,11 +1242,12 @@ def s3_policy_signature(selected_groups):
              "BUS_SEGMENT_CAPACITY","TRAIN_SEGMENT_CAPACITY","MULTIMODAL_STATION_PUDO_CAPACITY",
              "MULTIMODAL_NONSTATION_PUDO_CAPACITY","HUB_CAPACITY","FLEET_SIZING_SHARE","FLEET_VAN_SHARE","FLEET_TRUCK_SHARE",
              "CONVENTIONAL_DISPATCH_INTERVAL_MIN","MAX_MOVEMENTS_PER_JOURNEY","MAX_COMPLETE_JOURNEYS_PER_COHORT","MAX_PARTIAL_JOURNEYS_PER_COHORT",
-             "MAX_NO_DISPATCH_OPTIONS_PER_COHORT","MAX_EARLIEST_FIXED_OPTIONS_PER_DESTINATION","MAX_FLEXIBLE_EXPANSIONS_PER_STATE","BEAM_WIDTH_PER_DEPTH","MAX_PASSENGER_PT_COMPONENTS"]
+             "MAX_NO_DISPATCH_OPTIONS_PER_COHORT","MAX_EARLIEST_FIXED_OPTIONS_PER_DESTINATION","MAX_FLEXIBLE_EXPANSIONS_PER_STATE","BEAM_WIDTH_PER_DEPTH","MAX_PASSENGER_PT_COMPONENTS",
+             "HUB_PUDO_WALK_CARRIED_BY","BEAM_PT_RESERVE","MAX_PT_JOURNEYS_PER_COHORT"]
     payload = {"logic_version":STEP3_LOGIC_VERSION,"inputs":S3_CONTEXT["input_contract"],"parameters":{name:globals()[name] for name in names},
                "scenarios":SCENARIOS,"carriers":ACTIVE_CARRIERS,"run_mode":RUN_MODE_LABEL,"selected_groups":sorted(selected_groups),
                "benchmark_expansion_budget":STEP3_EXPANSION_BUDGET,
-               "road_policy":"OPERATING_PERIODS_WITH_ACTUAL_DISPATCH_REVALIDATION","nearby_walk_policy":"EXPLICIT_SYMMETRIC_ROAD_DISTANCE_PROXY; NO_ZERO_TIME_HUB_RULE"}
+               "road_policy":"OPERATING_PERIODS_WITH_ACTUAL_DISPATCH_REVALIDATION","nearby_walk_policy":"EXPLICIT_SYMMETRIC_ROAD_DISTANCE_PROXY; NO_ZERO_TIME_HUB_RULE; CARRIED_BY_" + HUB_PUDO_WALK_CARRIED_BY}
     payload["journey_search_policy"] = S3_CONTEXT["journey_search_policy"]
     return s3_json_hash(payload), payload
 
@@ -1427,7 +1435,7 @@ def s3_restore_frozen_ranker(saved):
     except (KeyError, RuntimeError) as error:
         raise RuntimeError(f'Frozen Step 3 policy is incompatible with the current architecture: {path}. '
                            'No saved files were changed.') from error
-    actual = pilot_policy_digest(policy, 'STEP3_ATTENTION_POMO_V2')
+    actual = pilot_policy_digest(policy, 'STEP3_ATTENTION_POMO_V3_MODE_NEUTRAL')
     if actual != report.get('policy_sha256'):
         raise RuntimeError(f'Frozen Step 3 policy weights failed the recorded digest check: {path}. Files were preserved.')
     policy = policy.to(PILOT_DEVICE).eval()
@@ -2017,6 +2025,14 @@ def build_movement_library(
                     )
                 )
                 continue
+            elif origin_type == "HUB" and destination_type == "HUB":
+                # Step 2C also seeds PT requests between two carrier hubs. A passenger may
+                # not collect a parcel at a hub (GoSend rule), and hub-to-hub moves are the
+                # carrier's own trunk work, so these routes stay out on purpose.
+                route_audit_rows.append(
+                    audit_row(row, "EXCLUDED", "MULTIMODAL_HUB_HUB_NO_PASSENGER_PICKUP_AT_HUB")
+                )
+                continue
             else:
                 route_audit_rows.append(
                     audit_row(row, "EXCLUDED", "UNSUPPORTED_MULTIMODAL_ENDPOINT_ROLE")
@@ -2092,6 +2108,11 @@ def build_movement_library(
                     current["distance_m"] = float(distance_m)
                     current["support_route_id"] = route_id
 
+    s3_require(HUB_PUDO_WALK_CARRIED_BY in {"COURIER", "PASSENGER"},
+               "HUB_PUDO_WALK_CARRIED_BY must be COURIER or PASSENGER")
+    # COURIER (default): carrier staff walk the parcel, so the walk is not passenger custody.
+    walk_by_passenger = HUB_PUDO_WALK_CARRIED_BY == "PASSENGER"
+    walk_label = "PASSENGER" if walk_by_passenger else "COURIER"
     synthetic_walk_rows: list[dict[str, Any]] = []
     for pair, support in sorted(walk_pair_support.items()):
         node_a, node_b = pair
@@ -2114,9 +2135,9 @@ def build_movement_library(
                 {
                     "movement_id": f"{walk_pair_id}::{direction_label}",
                     "source_route_candidate_id": support["support_route_id"],
-                    "route_type": "SYNTHETIC_PASSENGER_WALK",
-                    "movement_class": "PASSENGER_WALK_HUB_PUDO",
-                    "movement_mode": "PASSENGER_WALK",
+                    "route_type": f"SYNTHETIC_{walk_label}_WALK",
+                    "movement_class": f"{walk_label}_WALK_HUB_PUDO",
+                    "movement_mode": f"{walk_label}_WALK",
                     "vehicle_type": "",
                     "origin_node": origin,
                     "destination_node": destination,
@@ -2131,7 +2152,7 @@ def build_movement_library(
                     "pt_walk_distance_m": distance_m,
                     "pt_bus_distance_m": 0.0,
                     "pt_train_distance_m": 0.0,
-                    "passenger_component": True,
+                    "passenger_component": walk_by_passenger,
                     "passenger_pt_component": False,
                     "movement_capacity": np.nan,
                     "network_distance_proxy_used": True,
@@ -2172,7 +2193,8 @@ def build_movement_library(
     print(f"Conventional truck movements:      {(movements['movement_mode'] == 'TRUCK').sum():,}")
     print(f"Conventional van movements:        {(movements['movement_mode'] == 'VAN').sum():,}")
     print(f"Passenger PT movements:            {(movements['movement_mode'] == 'PASSENGER_PT').sum():,}")
-    print(f"Symmetric nearby walk connectors:  {(movements['movement_mode'] == 'PASSENGER_WALK').sum():,}")
+    print(f"Nearby hub-PUDO walk connectors:   {movements['movement_mode'].isin(WALK_MOVEMENT_MODES).sum():,} "
+          f"(carried by {HUB_PUDO_WALK_CARRIED_BY.lower()}, up to {NEARBY_WALK_MAX_NETWORK_DISTANCE_M:.0f} m)")
 
     multimodal_account = route_audit.loc[
         route_audit["route_type"].eq(MULTIMODAL_ROUTE_TYPE)
@@ -2526,6 +2548,8 @@ def annotate_candidate(
     uses_multimodal = bool(candidate["passenger_task_used"])
     candidate["_regime_a_eligible"] = regime_a
     candidate["_uses_multimodal"] = uses_multimodal
+    # Retention slots use actual PT use (a walk alone is not a PT journey).
+    candidate["_uses_pt"] = int(candidate["passenger_pt_components"]) > 0
     candidate["candidate_access_class"] = "A_COMPATIBLE" if regime_a else "B_ONLY"
     return candidate
 
@@ -2552,36 +2576,55 @@ def retain_complete_candidates(
     candidates: list[dict[str, Any]],
     node_lookup: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    """Keep up to MAX_COMPLETE_JOURNEYS_PER_COHORT complete journeys (PT encouraged, not prioritized).
+
+    1. The best road journey of each hub-access type (A, B-only), when one exists.
+    2. The best PT journey of each hub-access type, when one exists.
+    3. The other places go to the best remaining journeys of either mode.
+    At most MAX_PT_JOURNEYS_PER_COHORT kept journeys use PT. "Best" is the same
+    mode-neutral order for both modes: within 4 h first, then earliest arrival.
+    """
     annotated = [annotate_candidate(candidate, node_lookup) for candidate in candidates]
     annotated.sort(key=complete_candidate_rank)
     selected: list[dict[str, Any]] = []
     selected_keys: set[tuple[str, ...]] = set()
+    pt_kept = 0
+
+    def allowed(candidate):
+        return candidate_key(candidate) not in selected_keys and (
+            not candidate["_uses_pt"] or pt_kept < MAX_PT_JOURNEYS_PER_COHORT)
 
     slots = [
-        ("COMPLETE_A_CONVENTIONAL", lambda c: c["_regime_a_eligible"] and not c["_uses_multimodal"]),
-        ("COMPLETE_A_MULTIMODAL", lambda c: c["_regime_a_eligible"] and c["_uses_multimodal"]),
-        ("COMPLETE_B_ONLY_CONVENTIONAL", lambda c: not c["_regime_a_eligible"] and not c["_uses_multimodal"]),
-        ("COMPLETE_B_ONLY_MULTIMODAL", lambda c: not c["_regime_a_eligible"] and c["_uses_multimodal"]),
+        ("COMPLETE_A_CONVENTIONAL", lambda c: c["_regime_a_eligible"] and not c["_uses_pt"]),
+        ("COMPLETE_B_ONLY_CONVENTIONAL", lambda c: not c["_regime_a_eligible"] and not c["_uses_pt"]),
+        ("COMPLETE_A_PT", lambda c: c["_regime_a_eligible"] and c["_uses_pt"]),
+        ("COMPLETE_B_ONLY_PT", lambda c: not c["_regime_a_eligible"] and c["_uses_pt"]),
     ]
     for slot, predicate in slots:
-        match = next(
-            (c for c in annotated if predicate(c) and candidate_key(c) not in selected_keys),
-            None,
-        )
+        if len(selected) >= MAX_COMPLETE_JOURNEYS_PER_COHORT:
+            break
+        match = next((c for c in annotated if predicate(c) and allowed(c)), None)
         if match is not None:
             match["candidate_retention_slot"] = slot
             selected.append(match)
             selected_keys.add(candidate_key(match))
+            pt_kept += int(match["_uses_pt"])
 
     for candidate in annotated:
         if len(selected) >= MAX_COMPLETE_JOURNEYS_PER_COHORT:
             break
-        key = candidate_key(candidate)
-        if key in selected_keys:
+        if not allowed(candidate):
             continue
         candidate["candidate_retention_slot"] = "COMPLETE_GLOBAL_BACKUP"
         selected.append(candidate)
-        selected_keys.add(key)
+        selected_keys.add(candidate_key(candidate))
+        pt_kept += int(candidate["_uses_pt"])
+
+    counts = S3_CONTEXT["search_counts"]
+    counts["complete_pt_journeys_found"] += sum(int(c["_uses_pt"]) for c in annotated)
+    counts["complete_road_journeys_found"] += sum(int(not c["_uses_pt"]) for c in annotated)
+    counts["kept_pt_journeys"] += pt_kept
+    counts["kept_road_journeys"] += len(selected) - pt_kept
     return selected
 
 
@@ -2635,6 +2678,25 @@ def s3_state_features(state, cohort, destinations, nodes):
     )
 
 
+def s3_beam_with_pt_reserve(ordered):
+    """Cut the ordered frontier to BEAM_WIDTH_PER_DEPTH states.
+
+    Up to BEAM_PT_RESERVE places go to the best states that already carry the
+    parcel on PT; the rest follow the normal order. Kept states keep their order.
+    """
+    if len(ordered) <= BEAM_WIDTH_PER_DEPTH:
+        return list(ordered)
+    reserve = min(BEAM_PT_RESERVE, BEAM_WIDTH_PER_DEPTH)
+    pt_positions = [i for i, state in enumerate(ordered) if state.passenger_pt_count > 0][:reserve]
+    keep = set(pt_positions)
+    for i in range(len(ordered)):
+        if len(keep) >= BEAM_WIDTH_PER_DEPTH:
+            break
+        keep.add(i)
+    S3_CONTEXT["search_counts"]["beam_pt_states_reserved"] += sum(i >= BEAM_WIDTH_PER_DEPTH for i in pt_positions)
+    return [ordered[i] for i in sorted(keep)]
+
+
 def s3_rank_frontier(states, limit, cohort, destinations, nodes):
     score = S3_CONTEXT.get("journey_ranker")
     if score is not None and len(states) > limit:
@@ -2644,6 +2706,25 @@ def s3_rank_frontier(states, limit, cohort, destinations, nodes):
         S3_CONTEXT["search_counts"]["rl_ranked_frontiers"] += 1
         return [states[i] for i in order]
     return states
+
+
+def s3_journey_reward(state, release, index):
+    """Mode-neutral reward for one finished journey (PT encouraged, not prioritized).
+
+    1.0 when the parcel arrives within EXPRESS_SERVICE_HOURS, 0.5 later the same day.
+    Small bonuses: up to 0.10 for an earlier arrival and up to 0.05 for fewer road km.
+    The bonuses never lift a late journey above an on-time one, and PT has no bonus
+    of its own; it only earns the road-km bonus that any low-road path earns.
+    """
+    elapsed = max(0.0, (state.arrival_time - release).total_seconds() / 3600)
+    base = 1.0 if elapsed <= EXPRESS_SERVICE_HOURS + 1e-12 else 0.5
+    road_m = 0.0
+    for movement_id in state.movement_ids:
+        movement = index.rows[movement_id]
+        distance = float(movement["distance_m"])
+        if movement["route_type"] == CONVENTIONAL_ROUTE_TYPE and math.isfinite(distance):
+            road_m += distance
+    return base + 0.10 / (1.0 + elapsed) + 0.05 / (1.0 + road_m / 5000.0)
 
 
 if STEP3_USE_RL4CO:
@@ -2667,8 +2748,7 @@ if STEP3_USE_RL4CO:
         def advance(self, action):
             state = self.choices[action]
             if state.current_node in self.destinations:
-                elapsed = (state.arrival_time - self.release).total_seconds() / 3600
-                return (1.0 if elapsed <= EXPRESS_SERVICE_HOURS + 1e-12 else 0.5), True
+                return s3_journey_reward(state, self.release, self.index), True
             if len(state.movement_ids) >= MAX_MOVEMENTS_PER_JOURNEY:
                 return 0.0, True
             if state not in self.memo:
@@ -2699,14 +2779,15 @@ def s3_prepare_journey_ranker(cohorts, holdout_ods, validation_ods, endpoints, i
                     break
         return instances
     instances, valid = select(training, STEP3_TRAIN_COHORTS), select(validation, 24)
-    identity = ("journey-v1", S3_CONTEXT["input_contract"]["manifest_sha256"], STEP3_EXPANSION_BUDGET,
+    identity = ("journey-v2-mode-neutral", S3_CONTEXT["input_contract"]["manifest_sha256"], STEP3_EXPANSION_BUDGET,
                 tuple(x[0]["cohort_id"] for x in instances), tuple(x[0]["cohort_id"] for x in valid))
     checkpoint = OUT_ROOT_DIR / f".Step3AttentionTraining-{RUN_MODE_LABEL}.pt"
     policy = pilot_train_attention(instances, JourneyDecisionEnv, epochs=PILOT_TRAIN_EPOCHS, validation=valid,
                                    checkpoint=checkpoint, input_identity=identity)
     report.update(training_cohorts=len(instances), validation_cohorts=len(valid),
                   validation_return=policy.validation_return, heldout_od_pairs=len(holdout_ods),
-                  policy_sha256=pilot_policy_digest(policy, "STEP3_ATTENTION_POMO_V2"))
+                  policy_sha256=pilot_policy_digest(policy, "STEP3_ATTENTION_POMO_V3_MODE_NEUTRAL"),
+                  reward="MODE_NEUTRAL_ON_TIME_PLUS_EARLY_AND_LOW_ROAD_KM_BONUS")
 
     S3_CONTEXT["journey_ranker"] = policy.score_journey_chunks
     return report
@@ -2720,7 +2801,6 @@ def s3_compare_rankings(cohorts, endpoints, index, nodes, pt_segments, ranker):
     previous_certificates = S3_CONTEXT.get("operating_road_certificates", {})
     try:
         S3_CONTEXT["operating_road_query_audit"] = []
-        S3_CONTEXT["operating_road_certificates"] = dict(previous_certificates)
         sampled = cohorts.sort_values("cohort_id").sample(
             n=min(STEP3_BENCHMARK_COHORTS, len(cohorts)), random_state=42
         ).to_dict("records")
@@ -2731,6 +2811,9 @@ def s3_compare_rankings(cohorts, endpoints, index, nodes, pt_segments, ranker):
             for name, score in (methods if i % 2 == 0 else methods[::-1]):
                 S3_CONTEXT["journey_ranker"] = score
                 S3_CONTEXT["search_counts"] = defaultdict(int)
+                # Fair timing: both methods start from the same road-certificate cache,
+                # so the second run of a pair cannot reuse the first run's work.
+                S3_CONTEXT["operating_road_certificates"] = dict(previous_certificates)
                 start = time_module.perf_counter()
                 journeys = search_one_cohort(cohort, origins, destinations, index, nodes)
                 seconds = time_module.perf_counter() - start
@@ -2754,6 +2837,10 @@ def s3_compare_rankings(cohorts, endpoints, index, nodes, pt_segments, ranker):
                     "cohort_id": cohort["cohort_id"], "od_id": cohort["od_id"], "method": name,
                     "cohort_quantity": cohort["cohort_quantity"], "complete_options": len(complete),
                     "within_four_hours_options": sum(j["within_4h"] for j in complete),
+                    "kept_pt_journeys": sum(int(j["passenger_pt_components"]) > 0 for j in complete),
+                    "kept_road_journeys": sum(int(j["passenger_pt_components"]) == 0 for j in complete),
+                    "within_four_hours_pt_journeys": sum(bool(j["within_4h"]) and int(j["passenger_pt_components"]) > 0
+                                                         for j in complete),
                     "safe_partial_options": sum(not j["delivered"] and not j["no_dispatch"] for j in journeys),
                     "distinct_timed_paths": len({(j["movement_ids"], j["movement_departures"]) for j in complete}),
                     "distinct_timed_transport_resource_sets": len(resource_sets),
@@ -2906,7 +2993,7 @@ def search_one_cohort(
         S3_CONTEXT["search_counts"]["beam_states_truncated"] += max(0,len(pruned)-BEAM_WIDTH_PER_DEPTH)
         if _depth < MAX_MOVEMENTS_PER_JOURNEY:
             pruned = s3_rank_frontier(pruned, BEAM_WIDTH_PER_DEPTH, cohort, destination_set, node_lookup)
-        frontier = pruned[:BEAM_WIDTH_PER_DEPTH]
+        frontier = s3_beam_with_pt_reserve(pruned)
         if not frontier:
             break
 
@@ -3789,7 +3876,12 @@ def build_audit(
     ]
     check("MOVEMENT", "no_passenger_hub_hub", hub_hub_passenger.empty, len(hub_hub_passenger), "0")
 
-    walks = movements.loc[movements["movement_mode"].eq("PASSENGER_WALK")].copy()
+    # GoSend rule: no passenger custody starts at a hub (unless the PASSENGER sensitivity is set).
+    hub_pickup = movements[movements["passenger_component"] & movements["origin_node_type"].eq("HUB")]
+    check("MOVEMENT", "no_passenger_pickup_at_hub",
+          hub_pickup.empty or HUB_PUDO_WALK_CARRIED_BY == "PASSENGER", len(hub_pickup), "0")
+
+    walks = movements.loc[movements["movement_mode"].isin(WALK_MOVEMENT_MODES)].copy()
     walk_invalid = walks.loc[
         walks["distance_m"].gt(NEARBY_WALK_MAX_NETWORK_DISTANCE_M + 1e-9)
         | walks["duration_min"].gt(NEARBY_WALK_MAX_TIME_MIN + 1e-9)
@@ -4176,6 +4268,11 @@ def main() -> None:
         "parameters": {
             "pudo_handling_min": PUDO_HANDLING_MIN,
             "hub_handling_min": HUB_HANDLING_MIN,
+            "hub_pudo_walk_carried_by": HUB_PUDO_WALK_CARRIED_BY,
+            "walk_speed_kmh": PASSENGER_WALK_SPEED_KMH,
+            "beam_width_per_depth": BEAM_WIDTH_PER_DEPTH,
+            "beam_pt_reserve": BEAM_PT_RESERVE,
+            "max_pt_journeys_per_cohort": MAX_PT_JOURNEYS_PER_COHORT,
             "nearby_walk_max_network_distance_m": NEARBY_WALK_MAX_NETWORK_DISTANCE_M,
             "nearby_walk_max_time_min": NEARBY_WALK_MAX_TIME_MIN,
             "minimum_walk_duration_min": MIN_NEARBY_WALK_DURATION_MIN,
@@ -4354,8 +4451,8 @@ def s3_train_from_history(active_manifest):
         return {"method": "ORIGINAL_ORDER", "training_cohorts": 0}, None
     active = pd.read_pickle(active_manifest)
     pilot_ods = set(active["rl4co_screening_scope"]["holdout_od_ids"])
-    # Train on the current certified 2M pool. The old "4. Output Data" pool is from the old OD and its
-    # road graph no longer matches its 2D-A matrix. Holdout/validation ODs stay out of training.
+    # Train on this run's certified 2M pool (no old shared output folder).
+    # Holdout/validation ODs stay out of training.
     source = Path(STEP3_TRAIN_ROUTE_POOL_OVERRIDE) if STEP3_TRAIN_ROUTE_POOL_OVERRIDE is not None else Path(active_manifest)
     tables = s3_load_cbd(source, historical=True)
     # Same rule as Step 2B.0: history may differ only in demand_source_signature.
@@ -4393,7 +4490,7 @@ if __name__ == "__main__":
 # Train alignment uses the matched trip shape, clipped to exact stop occurrences.
 # Geometry and complete-map caches reuse verified matching results; upstream steps are not rerun.
 # Train geometry gaps, declared zero-time links and walking proxies are explicit.
-# Output: 4. Output Data/Step3VisualisationV7/<mode>/<run signature>/
+# Output: <Step 2 arm folder>/Step3VisualisationV7/<mode>/<run signature>/
 # One HTML embeds compressed sections; only the selected section is decoded.
 # pandas/numpy/pyarrow/geopandas/shapely must already be installed by Step 3.
 # Leaflet + MapLibre + OpenFreeMap tiles require an internet connection.
@@ -4919,7 +5016,7 @@ def v_load_run(base_dir, run_mode):
     v_require(run_dir.name == mode and manifest.get("run_mode") == mode,
               "Step 3 mode/folder mismatch; TEST and PRODUCTION cannot be mixed")
     expected_status = "COMPLETE_TEST_MODE" if mode == "TEST" else "COMPLETE_FULL_PRODUCTION_CERTIFIED"
-    v_require(manifest.get("status") == expected_status and manifest.get("logic_version") == "V7_CBD_OPERATING_PERIOD_AND_2M_RESOURCE_HANDOFF",
+    v_require(manifest.get("status") == expected_status and manifest.get("logic_version") == "V9_GOSEND_COURIER_HUB_WALK_PT_RESERVE_MODE_NEUTRAL",
               "Run the revised, completed Step 3 cell first")
     policy = json.loads((run_dir / "Step3InputContract.json").read_text(encoding="utf-8"))
     contract = manifest["input_contract"]

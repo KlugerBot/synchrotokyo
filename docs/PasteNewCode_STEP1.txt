@@ -96,7 +96,7 @@ STEP2_PILOT_OD_PAIRS = 6
 STEP2_ROAD_REQUEST_BUDGET = 32  # Per OD and road operating period.
 STEP2_PT_REQUEST_BUDGET = 32    # Per OD and PT departure window (main run; tight budgets are a separate benchmark).
 STEP3_EXPANSION_BUDGET = 256    # Per cohort, for both beam rankings.
-STEP3_BENCHMARK_COHORTS = 24
+STEP3_BENCHMARK_COHORTS = 96  # Held-out cohorts in the paired Step 3 benchmark.
 PILOT_TRAIN_EPOCHS = 8
 for name in ("STEP2_ROAD_REQUEST_BUDGET", "STEP2_PT_REQUEST_BUDGET",
              "STEP3_EXPANSION_BUDGET", "STEP3_BENCHMARK_COHORTS", "PILOT_TRAIN_EPOCHS"):
@@ -115,7 +115,7 @@ MODEL_DIM, MODEL_HEADS, MODEL_DROPOUT = 256, 8, 0.1
 MODEL_LR = 1e-4
 POMO_STARTS = 4
 POMO_SCORE_CHUNK = 128
-STEP4_EXISTING_RUN = None  # Optional exact existing Step 4 run folder.
+STEP4_EXISTING_RUN = None  # Optional Step 4 root folder. None: 0. TestRL4CO/Step4 (full) or Step4Pilot.
 STEP4_MODE = "full"  # "pilot" restricts Step 4 to eight OD–carrier groups per pool.
 
 def select_screening_arm(arm):
