@@ -1,4 +1,4 @@
-# STEP 4A - full cell copied from docs/RevRL4COCODE.txt, lines 64936-65534.
+# STEP 4A - full cell copied from docs/RevRL4COCODE.txt, lines 65020-65618.
 # Replace the whole '6. STEP 4' cell in Colab with this code.
 
 # Step 4A. Initialize and verify all four pools, then estimate passenger supply.
