@@ -1,0 +1,173 @@
+EVALUATION OF ComprehensiveResults_Full_20261215-110522.csv
+Tokyo CBD parcel crowdshipping study (Chiyoda / Chuo / Minato)
+Run generated 2026-12-15 11:05 JST. Step 2 mode: Full. Step 4 mode: full.
+Step 4 run folder: 0. TestRL4CO/Step4/full/c5e7bed1.../20261112-045355-235210
+Demand: 9,754 parcels/day (Yamato 4,807 / Sagawa 2,672 / JP Post 2,275).
+
+Pools are named "<Step 2 screening>-<Step 3 construction>", for example
+"Baseline-RL4CO" = Step 2 used the original order, Step 3 used the RL4CO ranker.
+
+Sections A-G come straight from the CSV. Section H lists findings we got from
+other outputs of the same run (the Step 3 log and the separate 2.1 vehicle-km
+cell). Section I is the fix list we agreed on.
+
+
+A. INPUTS AND DEMAND (all checks pass)
+-------------------------------------------------------------------------------
+- Network inside the 3 wards: 138 logistics facilities (89 hubs, 49 PUDOs),
+  742 transit access stops (1,632 more stops outside kept as context),
+  70,238 road nodes and 80,232 road edges.
+- Step 2A audit: 40 of 40 checks PASS.
+- Demand check: all 4 pools carry exactly 9,754/day through Step 3, Step 4B
+  (4,807 / 2,672 / 2,275) and the Step 4D input. The demand change worked.
+- Ridership survey years used in Step 4A: JR East 2013-2023 (558 groups),
+  Toei 2022 (119), Tokyo Metro 2024 (145). The JR East data is old and mixed
+  in age; this is a limitation to state.
+
+
+B. STEP 2 ROUTE SCREENING
+-------------------------------------------------------------------------------
+                    groups  cap/group  checks  usable   final routes
+  Road, original       40      32      1,280   98.4 %      108
+  Road, RL4CO          40      32      1,280   97.7 %      108
+  Transit, original   400      32        448   92.6 %    1,200
+  Transit, RL4CO      400      32        463   91.4 %    1,200
+
+What it means:
+- Both orders end with the same number of final routes, and every group gets
+  a route. RL4CO screening is not better here.
+- The request budget never binds. Transit uses about 1.1 checks per group
+  against a cap of 32, so the order in which requests are checked hardly
+  matters. A ranker can only help when the budget is tight, so this run
+  cannot show a Step 2 benefit. (Planned: a tight-budget benchmark with 2 / 4 /
+  8 requests per group.)
+
+
+C. STEP 3 JOURNEY POOLS
+-------------------------------------------------------------------------------
+- All 4 pools: 5,400 cohorts, about 40,600 saved journey options, 0 audit
+  failures, production certified.
+- Ranking benchmark (24 held-out cohorts, 256 expansions each): every pool
+  reaches 91.7 % of cohorts with a complete option and with a 4-hour option.
+  RL4CO-RL4CO expands the fewest states (2,476 vs about 2,720) and makes the
+  fewest road dispatch checks (5,682 vs 8,761-10,723). The total times
+  (75-131 s) are not measured the same way, so they are not a fair speed test.
+- Cohorts that have at least one complete PT journey:
+      Baseline-Baseline 4,237   Baseline-RL4CO 4,354
+      RL4CO-Baseline    3,880   RL4CO-RL4CO    2,533
+  RL4CO-RL4CO keeps far fewer PT journeys. The ranker and the journey caps
+  prune PT options before Step 4 ever sees them. This is the main reason the
+  PT results in section E are so small.
+
+
+D. STEP 4 BASE CASES WITHOUT PT (S1 and S2, MILP, proven optimal)
+-------------------------------------------------------------------------------
+                    scen  same-day  unmet   vehicle-km (truck / van)
+  Baseline-Baseline  S1    4,003    5,751   1,459 (358 / 1,101)
+                     S2    8,794      960   1,552 (600 /   952)
+  Baseline-RL4CO     S1    4,003    5,751   1,443 (407 / 1,036)
+                     S2    8,794      960   1,499 (700 /   798)
+  RL4CO-Baseline     S1    4,687    5,067   2,152 (667 / 1,485)
+                     S2    8,794      960   2,487 (658 / 1,829)
+  RL4CO-RL4CO        S1    4,347    5,407   1,860 (618 / 1,242)
+                     S2    8,794      960   2,272 (440 / 1,833)
+
+What it means:
+- S1 delivers only 41-48 % of parcels the same day; S2 delivers 90 %. The
+  same-day shortfall is a real result and must be reported, not hidden.
+- Pools built on RL4CO Step 2 screening drive 27-60 % more vehicle-km. The
+  RL4CO road screening picks longer truck/van routes (see H).
+- Road CO2 is small (320-560 kg). The modeled total (about 3,700-4,100 kg) is
+  dominated by a fixed PT service term of about 3,738 kg that appears even
+  when no parcel uses PT. Report road CO2 and PT service CO2 separately.
+
+
+E. STEP 4 PT SCENARIOS (S3-S8)
+-------------------------------------------------------------------------------
+- Policy cases with a PT minimum: 72 of 72 are INFEASIBLE (18 per pool).
+  Targets: S3/S4 = 976 parcels, S5/S6 = 1,464, S7/S8 = 1,951.
+- The same cases without the PT target (diagnostic) are all optimal, but PT
+  carries only 5-216 parcels (0.05-2.2 % of demand).
+- Highest certified PT amount by pool (over 1, 2 and 5 % participation):
+      Baseline-Baseline 28-126   Baseline-RL4CO 29-229
+      RL4CO-Baseline    38-347   RL4CO-RL4CO    21-72
+  So even the best case misses the smallest target (976) by about 630
+  parcels.
+- Relaxation tests (which limit binds):
+    * Unlimited passengers: the ceiling rises to 112-1,481 parcels.
+    * Unlimited storage or unlimited PT segments: no change.
+  The binding limit is the number of passengers available to carry parcels,
+  not storage or PT capacity.
+- Bus carrying opportunities are 0 in every case. Bus boardings exist
+  (about 174 modeled bus trips), but the supply rounds to zero capacity.
+  Only trains carry parcels.
+- S5-S8 give exactly the same PT ceilings as S3/S4, because the higher
+  targets do not change what is possible. They add no new information until
+  the PT ceiling rises.
+
+
+F. STEP 4 SOLVER BENCHMARK (20 cases per pool)
+-------------------------------------------------------------------------------
+- MILP (cold) and MILP with an RL4CO start: an audited solution in 20 of 20 in
+  every pool; proven optimal in 20 of 20, except RL4CO-Baseline (14 of 20; 6
+  hit the 300 s limit).
+- The RL4CO start does not speed MILP up (mean 64 s vs 61 s cold).
+- Capacity-aware greedy: an audited solution in 6-10 of 20; mean cost gap to
+  MILP 9.6-16.8 %. Fast (under 1.5 s).
+- RL4CO policy: an audited solution in 3-10 of 20; mean cost gap 16.7-53.5 %.
+  Fast (about 2 s) but worse than greedy.
+
+
+G. STEP 4C POLICY TRAINING
+-------------------------------------------------------------------------------
+- The reward stays between -0.003 and -0.008 and is flat across epochs (e.g.
+  Baseline-Baseline -0.0034 in epoch 1, -0.0036 in the last epoch).
+- The mean absolute advantage is about 0.0001, so the policy gets almost no
+  learning signal. The reward scale is too small and too uniform.
+- All 16 practice-case test rewards are negative (-0.0019 to -0.0087).
+
+
+H. FINDINGS FROM OTHER OUTPUTS OF THE SAME RUN
+-------------------------------------------------------------------------------
+- Truck routes (2.1 vehicle-km cell): the RL4CO road screening gives longer
+  truck routes. Mean 1.49 -> 3.38 km, total 179 -> 406 km; 44 of 180 matched
+  groups longer, 0 shorter; 69 % of OD-vehicle groups use the same facilities.
+  The cause is the old road reward 1 + 1/(1 + minutes/30), which gives
+  almost the same reward to fast and slow routes.
+- Step 3 log: 78 % of multimodal routes were excluded (3,000 hub <-> PUDO PT
+  legs and 1,200 with an "UNSUPPORTED_MULTIMODAL_ENDPOINT_ROLE"; 1,200
+  PUDO -> PUDO kept). Hundreds of thousands of complete journeys (345k-587k
+  per pool) were found but not kept, because the beam and journey caps
+  bind and PT journeys lose out to road journeys.
+- The Step 3 PT ranker reward (1.0 within 4 h, 0.5 later the same day)
+  favours whichever mode is on time, so PT gets no special help. This is
+  intended ("encouraged but not prioritised").
+
+
+I. CONCLUSIONS AND THE AGREED FIXES
+-------------------------------------------------------------------------------
+Main results that can be presented now:
+1. The pipeline carries 9,754 parcels/day correctly through every step.
+2. Without PT, same-day delivery is 41-48 % (S1) or 90 % (S2).
+3. With the current journey pools, crowdshipping by PT reaches at most a few
+   hundred parcels per day (0.2-3.6 %). No PT target from S3-S8 can be met.
+4. The binding limit is passenger supply, not storage or PT capacity.
+5. MILP is the reliable solver; greedy is a fast fallback; the RL4CO policy
+   and RL4CO warm start add nothing yet.
+
+Fixes (batches 1-4):
+- Step 1/2A/2C: PT access radius 500 m, walking 4.7 km/h, PT request budget
+  32 (batch 1, done).
+- Step 2B/2C: relative-time reward for road and PT rankers; rankers trained
+  on this run's Baseline arm, not "4. Output Data" (batch 2, done).
+- Step 3: walk 500 m; mode-neutral reward; reserve 20 of 80 beam places for
+  PT; keep up to 3 of 5 journeys for PT; investigate the 1,200 excluded
+  routes; fair timing; larger held-out set; demand totals 4,807/2,672/2,275
+  (batch 3).
+- Step 4: fix bus supply rounding; report the same-day shortfall and the PT
+  ceiling; keep S3-S8 but present the no-target cases as the main result;
+  rescale the training reward and add cases/epochs; label the 30-minute
+  destination decay and the 50 % eligible-boarders factor as assumptions;
+  remove the hardcoded Step 4 folder and "4. Output Data" (batch 4).
+- Later: tight-budget Step 2 benchmark; sensitivity on the 30-minute value
+  (15/30/60), the 50 % factor, participation and the other parameters.
