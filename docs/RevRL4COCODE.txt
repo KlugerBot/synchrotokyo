@@ -8826,6 +8826,60 @@ def step2_load_road_replay(prep, path):
     return roads
 
 
+def step2_cached_pt_times(pt, status):
+    """Fastest accepted PT time per request, read from 2G-B's saved route cache.
+
+    The options file keeps only the final 3 itineraries per OD/window, so a request
+    pushed out of those slots has no row there. Its saved physical query still holds
+    every itinerary it found. This applies 2G-B's own acceptance rule
+    (gb_option_tables): an itinerary counts only if it departs inside the
+    requested 10-minute window. No routing is run.
+    """
+    import gzip
+    from concurrent.futures import ThreadPoolExecutor
+
+    saved = Path(str(pt["step2gb_query_cache_directory"]).replace(chr(92), "/"))
+    marker = "0. TestRL4CO/"
+    if not saved.is_dir() and marker in str(saved):  # New Colab mount point.
+        saved = Path(STEP2_TEST_PROJECT_ROOT) / str(saved)[str(saved).index(marker):]
+    peer = step2_arm_file("RL4CO", "Step2GBDetailedItineraries/cache")  # 2G-B shares query caches across arms.
+    folders = [folder for folder in dict.fromkeys([saved, peer]) if (Path(folder) / "q").is_dir()]
+    if not folders:
+        raise FileNotFoundError(f"The Baseline 2G-B query cache is missing: {saved}")
+    day = pd.Timestamp(pt.get("service_date", globals().get("GB_CANONICAL_DATE", "2025-03-12"))).normalize()
+    window_s = int(globals().get("GB_PT_WINDOW_MIN", 10)) * 60
+
+    def read(row):
+        key = str(row.physical_query_cache_key)
+        for folder in folders:
+            file = Path(folder) / "q" / (key + ".json.gz")
+            if file.is_file():
+                break
+        else:
+            return row.candidate_id, np.nan, -1, "CACHE_FILE_MISSING"
+        with gzip.open(file, "rt", encoding="utf-8") as stream:
+            record = json.load(stream)
+        options = record.get("payload", {}).get("options")
+        if record.get("key") != key or not isinstance(options, list):
+            return row.candidate_id, np.nan, -1, "CACHE_RECORD_INVALID"
+        # Same acceptance rule as gb_option_tables: departs inside the requested window.
+        start = int((pd.Timestamp(row.departure_time_slice) - day).total_seconds())
+        inside = [o["duration_seconds"] / 60 for o in options
+                  if start <= int(o["departure_seconds"]) < start + window_s]
+        return row.candidate_id, (min(inside) if inside else np.nan), len(inside), "OK"
+
+    wanted = status.loc[pd.to_numeric(status["accepted_option_count"]).gt(0),
+                        ["candidate_id", "physical_query_cache_key", "departure_time_slice"]]
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        rows = list(pool.map(read, wanted.itertuples(index=False)))
+    found = pd.DataFrame(rows, columns=["candidate_id", "cached_pt_time_min", "cached_accepted_count", "cache_status"])
+    bad = found.loc[found["cache_status"].ne("OK")]
+    if len(bad):
+        raise ValueError(f"{len(bad):,} accepted Baseline PT requests have no readable saved query "
+                         f"({bad['cache_status'].value_counts().to_dict()}). No routing was run.")
+    return found.set_index("candidate_id")
+
+
 def step2_load_pt_replay(prep, path):
     pt = pd.read_pickle(path)
     complete = pt.get("step2gb_full_production_complete") or (not STEP2_TEST_FULL_RUN and pt.get("step2gb_complete"))
@@ -8841,14 +8895,25 @@ def step2_load_pt_replay(prep, path):
         for key in keys:
             table[key] = table[key].astype(str)
     transit = candidates.merge(status[keys + ["accepted_option_count"]], on=keys, validate="one_to_one")
-    options = pd.read_parquet(step2_rebase(pt["step2gb_route_options_parquet"]))
-    if options.empty:
-        fastest = pd.Series(dtype=float)
-    else:
-        fastest = (options.assign(candidate_id=options["candidate_id"].astype(str))
-                   .groupby("candidate_id")["exact_pt_travel_time_min"].min())
-    transit["observed_pt_time_min"] = transit["candidate_id"].map(fastest)
+    # The options file keeps only the final 3 itineraries per OD/window, so most
+    # accepted requests have no row there. Read their times from the saved queries,
+    # only for the requests the ranker sees (the 2G-A queue), not all 57,600.
+    cached = step2_cached_pt_times(pt, status.loc[status["candidate_id"].isin(transit["candidate_id"])])
+    # Check the cache against 2G-B's own accepted counts and retained itineraries.
     accepted = pd.to_numeric(transit["accepted_option_count"], errors="raise").gt(0)
+    counts = transit.loc[accepted].set_index("candidate_id")["accepted_option_count"].astype(int)
+    if not cached["cached_accepted_count"].reindex(counts.index).eq(counts).all():
+        raise ValueError("Saved PT queries disagree with 2G-B's accepted itinerary counts. No ranker was trained.")
+    options = pd.read_parquet(step2_rebase(pt["step2gb_route_options_parquet"]),
+                              columns=["candidate_id", "exact_pt_travel_time_min"])
+    retained = (options.assign(candidate_id=options["candidate_id"].astype(str))
+                .groupby("candidate_id")["exact_pt_travel_time_min"].min())
+    both = retained.index.intersection(cached.index)
+    if (cached.loc[both, "cached_pt_time_min"] > retained.loc[both] + 1e-6).any():
+        raise ValueError("A retained 2G-B itinerary is faster than its saved query allows. No ranker was trained.")
+    transit["observed_pt_time_min"] = transit["candidate_id"].map(cached["cached_pt_time_min"])
+    print(f"[RL4CO pt] Fastest accepted time read from saved 2G-B queries for {int(accepted.sum()):,} requests "
+          f"({len(both):,} also have a retained itinerary); zero routing calls.", flush=True)
     transit["observed_reward"] = step2_relative_time_reward(
         transit, ["od_id", "routing_window_id"], transit["observed_pt_time_min"], accepted)
     return transit
@@ -19245,6 +19310,60 @@ def step2_load_road_replay(prep, path):
     return roads
 
 
+def step2_cached_pt_times(pt, status):
+    """Fastest accepted PT time per request, read from 2G-B's saved route cache.
+
+    The options file keeps only the final 3 itineraries per OD/window, so a request
+    pushed out of those slots has no row there. Its saved physical query still holds
+    every itinerary it found. This applies 2G-B's own acceptance rule
+    (gb_option_tables): an itinerary counts only if it departs inside the
+    requested 10-minute window. No routing is run.
+    """
+    import gzip
+    from concurrent.futures import ThreadPoolExecutor
+
+    saved = Path(str(pt["step2gb_query_cache_directory"]).replace(chr(92), "/"))
+    marker = "0. TestRL4CO/"
+    if not saved.is_dir() and marker in str(saved):  # New Colab mount point.
+        saved = Path(STEP2_TEST_PROJECT_ROOT) / str(saved)[str(saved).index(marker):]
+    peer = step2_arm_file("RL4CO", "Step2GBDetailedItineraries/cache")  # 2G-B shares query caches across arms.
+    folders = [folder for folder in dict.fromkeys([saved, peer]) if (Path(folder) / "q").is_dir()]
+    if not folders:
+        raise FileNotFoundError(f"The Baseline 2G-B query cache is missing: {saved}")
+    day = pd.Timestamp(pt.get("service_date", globals().get("GB_CANONICAL_DATE", "2025-03-12"))).normalize()
+    window_s = int(globals().get("GB_PT_WINDOW_MIN", 10)) * 60
+
+    def read(row):
+        key = str(row.physical_query_cache_key)
+        for folder in folders:
+            file = Path(folder) / "q" / (key + ".json.gz")
+            if file.is_file():
+                break
+        else:
+            return row.candidate_id, np.nan, -1, "CACHE_FILE_MISSING"
+        with gzip.open(file, "rt", encoding="utf-8") as stream:
+            record = json.load(stream)
+        options = record.get("payload", {}).get("options")
+        if record.get("key") != key or not isinstance(options, list):
+            return row.candidate_id, np.nan, -1, "CACHE_RECORD_INVALID"
+        # Same acceptance rule as gb_option_tables: departs inside the requested window.
+        start = int((pd.Timestamp(row.departure_time_slice) - day).total_seconds())
+        inside = [o["duration_seconds"] / 60 for o in options
+                  if start <= int(o["departure_seconds"]) < start + window_s]
+        return row.candidate_id, (min(inside) if inside else np.nan), len(inside), "OK"
+
+    wanted = status.loc[pd.to_numeric(status["accepted_option_count"]).gt(0),
+                        ["candidate_id", "physical_query_cache_key", "departure_time_slice"]]
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        rows = list(pool.map(read, wanted.itertuples(index=False)))
+    found = pd.DataFrame(rows, columns=["candidate_id", "cached_pt_time_min", "cached_accepted_count", "cache_status"])
+    bad = found.loc[found["cache_status"].ne("OK")]
+    if len(bad):
+        raise ValueError(f"{len(bad):,} accepted Baseline PT requests have no readable saved query "
+                         f"({bad['cache_status'].value_counts().to_dict()}). No routing was run.")
+    return found.set_index("candidate_id")
+
+
 def step2_load_pt_replay(prep, path):
     pt = pd.read_pickle(path)
     complete = pt.get("step2gb_full_production_complete") or (not STEP2_TEST_FULL_RUN and pt.get("step2gb_complete"))
@@ -19260,14 +19379,25 @@ def step2_load_pt_replay(prep, path):
         for key in keys:
             table[key] = table[key].astype(str)
     transit = candidates.merge(status[keys + ["accepted_option_count"]], on=keys, validate="one_to_one")
-    options = pd.read_parquet(step2_rebase(pt["step2gb_route_options_parquet"]))
-    if options.empty:
-        fastest = pd.Series(dtype=float)
-    else:
-        fastest = (options.assign(candidate_id=options["candidate_id"].astype(str))
-                   .groupby("candidate_id")["exact_pt_travel_time_min"].min())
-    transit["observed_pt_time_min"] = transit["candidate_id"].map(fastest)
+    # The options file keeps only the final 3 itineraries per OD/window, so most
+    # accepted requests have no row there. Read their times from the saved queries,
+    # only for the requests the ranker sees (the 2G-A queue), not all 57,600.
+    cached = step2_cached_pt_times(pt, status.loc[status["candidate_id"].isin(transit["candidate_id"])])
+    # Check the cache against 2G-B's own accepted counts and retained itineraries.
     accepted = pd.to_numeric(transit["accepted_option_count"], errors="raise").gt(0)
+    counts = transit.loc[accepted].set_index("candidate_id")["accepted_option_count"].astype(int)
+    if not cached["cached_accepted_count"].reindex(counts.index).eq(counts).all():
+        raise ValueError("Saved PT queries disagree with 2G-B's accepted itinerary counts. No ranker was trained.")
+    options = pd.read_parquet(step2_rebase(pt["step2gb_route_options_parquet"]),
+                              columns=["candidate_id", "exact_pt_travel_time_min"])
+    retained = (options.assign(candidate_id=options["candidate_id"].astype(str))
+                .groupby("candidate_id")["exact_pt_travel_time_min"].min())
+    both = retained.index.intersection(cached.index)
+    if (cached.loc[both, "cached_pt_time_min"] > retained.loc[both] + 1e-6).any():
+        raise ValueError("A retained 2G-B itinerary is faster than its saved query allows. No ranker was trained.")
+    transit["observed_pt_time_min"] = transit["candidate_id"].map(cached["cached_pt_time_min"])
+    print(f"[RL4CO pt] Fastest accepted time read from saved 2G-B queries for {int(accepted.sum()):,} requests "
+          f"({len(both):,} also have a retained itinerary); zero routing calls.", flush=True)
     transit["observed_reward"] = step2_relative_time_reward(
         transit, ["od_id", "routing_window_id"], transit["observed_pt_time_min"], accepted)
     return transit
