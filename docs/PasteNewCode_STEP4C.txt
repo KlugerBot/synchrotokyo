@@ -1,0 +1,600 @@
+# STEP 4C - full cell copied from docs/RevRL4COCODE.txt, lines 66519-67115.
+# Replace the whole 'STEP 4C' cell in Colab with this code.
+
+# Step4C. Resume this stage from verified Drive inputs.
+
+# Hide only deprecation warnings, including repeated IPython/Jupyter warnings.
+def _tokyo_cbd_hide_deprecations():
+    import os
+    import re
+    import warnings
+
+    categories = (DeprecationWarning, PendingDeprecationWarning)
+    message = r".*(?:\bdeprecated\b|\bdeprecations?\b|\bscheduled for removal\b|\bwill be removed in (?:a )?future\b)"
+    for category in categories:
+        warnings.filterwarnings("ignore", category=category)
+    warnings.filterwarnings("ignore", message=message)
+
+    # A library can temporarily force all warnings on. Still drop deprecations
+    # at display time, and pass other warnings to the existing display handler.
+    original = warnings.showwarning
+    if not getattr(original, "_tokyo_cbd_deprecation_filter", False):
+        pattern = re.compile(message, re.I | re.S)
+
+        def showwarning(text, category, filename, lineno, file=None, line=None):
+            if (issubclass(category, categories)
+                    or "deprecation" in category.__name__.lower()
+                    or pattern.match(str(text))):
+                return
+            return original(text, category, filename, lineno, file=file, line=line)
+
+        showwarning._tokyo_cbd_deprecation_filter = True
+        warnings.showwarning = showwarning
+
+    # Apply category filters in Python subprocesses as well.
+    options = [value for value in os.environ.get("PYTHONWARNINGS", "").split(",") if value]
+    for category in categories:
+        option = f"ignore::{category.__name__}"
+        options = [value for value in options if value != option]
+        options.append(option)
+    os.environ["PYTHONWARNINGS"] = ",".join(options)
+
+
+_tokyo_cbd_hide_deprecations()
+
+# Reconstruct earlier in-memory state from Drive if the kernel restarted.
+if ("run_step4_stage" not in globals() or set(STEP4_CONTEXTS) != set(STEP3_POOLS)
+        or any(prior is None for _, prior in STEP4_CONTEXTS.values())):
+    import gzip, base64
+    exec(compile(gzip.decompress(base64.b64decode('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')), '<Step 4A restart>', 'exec'), globals())
+# Restore only stages not already in memory (skips them after a normal run).
+run_step4_stage('4B', '# Step 4B — Shared capacities, compatible passenger paths and emissions\nfrom scipy.sparse import coo_matrix\n\nJ4, C4 = len(journeys4), len(coh4)\nji4 = {v: i for i, v in enumerate(journeys4.journey_id)}\nci4 = {v: i for i, v in enumerate(coh4.cohort_id)}\ncohort_idx4 = journeys4.cohort_id.map(ci4).to_numpy(dtype=int)\nunrounded_demand4 = coh4.cohort_quantity.to_numpy(dtype=float)\n\n# Whole-parcel demand. Rounding each batch on its own fails at about 1 parcel per\n# batch (0.45 -> 0 on all 20 batches loses the OD), so round in three steps:\n#   1) Carrier total = its summed batch sizes, rounded half-up. In a full run this is\n#      exactly the Step 3 demand basis (4,807 / 2,672 / 2,275).\n#   2) Largest remainder: each OD-carrier pair gets its daily demand rounded down; the\n#      parcels still missing go one each to the pairs with the largest leftover\n#      (ties: larger daily demand, then lower pair ID).\n#   3) Each pair\'s parcels are spread over its release times: n // 20 per batch, and\n#      the n % 20 extra parcels at evenly spaced release times.\n# Every batch ends at its Step 3 size rounded down or up.\nDEMAND_ROUNDING4 = "CARRIER_EXACT_LARGEST_REMAINDER_EVEN_RELEASE_V1"\nROUNDING_EPS4 = 1e-9\n\ndef whole_parcel_demand4(quantity, cohorts):\n    quantity = np.asarray(quantity, dtype=float)\n    require4(len(quantity) == len(cohorts) and np.isfinite(quantity).all() and (quantity >= 0).all(),\n             "Batch demand must be finite and non-negative.")\n    frame = pd.DataFrame({\n        "row": np.arange(len(cohorts)),\n        "carrier": cohorts.parcel_carrier_code.astype(str).to_numpy(),\n        "pair": cohorts.od_company_group_id.astype(str).to_numpy(),\n        "release": pd.to_datetime(cohorts.release_time).to_numpy(),\n        "q": quantity,\n    })\n    # Step 1 and 2: whole parcels per OD-carrier pair, exact per carrier.\n    pairs = frame.groupby(["carrier", "pair"], sort=True).q.sum().rename("daily").reset_index()\n    floor = np.floor(pairs.daily.to_numpy() + ROUNDING_EPS4)\n    pairs["left"] = np.clip(pairs.daily.to_numpy() - floor, 0, None)\n    pairs["whole"] = floor.astype(np.int64)\n    totals = {}\n    for carrier, block in pairs.groupby("carrier", sort=True):\n        target = int(np.floor(block.daily.sum() + 0.5 + ROUNDING_EPS4))\n        missing = target - int(block.whole.sum())\n        require4(0 <= missing <= int((block.left > ROUNDING_EPS4).sum()),\n                 f"{carrier}: largest-remainder rounding cannot reach {target:,} parcels.")\n        ranked = block.sort_values(["left", "daily", "pair"], ascending=[False, False, True], kind="stable")\n        pairs.loc[ranked.index[:missing], "whole"] += 1\n        totals[carrier] = target\n    # Step 3: spread each pair\'s parcels evenly over its release times.\n    whole = np.zeros(len(frame), dtype=np.int64)\n    pair_whole = np.zeros(len(frame), dtype=np.int64)\n    lookup = dict(zip(zip(pairs.carrier, pairs.pair), pairs.whole))\n    for key, block in frame.groupby(["carrier", "pair"], sort=True):\n        rows = block.sort_values(["release", "row"], kind="stable").row.to_numpy()\n        n, slots = int(lookup[key]), len(rows)\n        counts = np.full(slots, n // slots, dtype=np.int64)\n        extra = n % slots\n        if extra:\n            counts[((np.arange(extra) + 0.5) * slots / extra).astype(np.int64)] += 1\n        whole[rows] = counts\n        pair_whole[rows] = n\n    # Checks: pairs, carriers and every batch.\n    check = frame.assign(whole=whole).groupby(["carrier", "pair"], sort=True).whole.sum()\n    require4(check.to_numpy().tolist() == pairs.whole.to_numpy().tolist(), "A pair\'s batches do not add up to its whole parcels.")\n    by_carrier = frame.assign(whole=whole).groupby("carrier").whole.sum()\n    require4({c: int(v) for c, v in by_carrier.items()} == totals, "A carrier\'s batches do not add up to its total.")\n    require4(((whole >= np.floor(quantity + ROUNDING_EPS4)) & (whole <= np.ceil(quantity - ROUNDING_EPS4))).all(),\n             "A batch moved by a full parcel or more.")\n    return whole, pair_whole, totals\n\ndemand4, pair_whole_parcels4, carrier_totals4 = whole_parcel_demand4(unrounded_demand4, coh4)\nif MODE4 == "full":\n    # A full run must carry exactly the per-carrier totals Step 3 recorded.\n    basis4 = manifest4.get("input_contract", {}).get("demand_basis")\n    require4(basis4 is not None, "This Step 3 pool has no demand basis. Run the updated Step 3 first.")\n    expected4 = {c: int(round(v["target_daily_total"])) for c, v in basis4["carriers"].items()}\n    require4(carrier_totals4 == expected4,\n             f"Whole-parcel totals {carrier_totals4} differ from the Step 3 demand basis {expected4}.")\ncoh4.assign(whole_parcels=demand4, pair_whole_parcels=pair_whole_parcels4).to_parquet(\n    output4 / "rounded_cohorts.parquet", index=False)\nprint(f"Whole-parcel demand: {carrier_totals4} = {int(demand4.sum()):,} parcels/day ({DEMAND_ROUNDING4})", flush=True)\ntotal4 = demand4.sum()\nrequire4(total4 > 0, "The selected cohorts have no positive demand.")\nsame4 = journeys4.same_day_delivered.to_numpy(dtype=bool)\ncomplete4 = journeys4.delivered.to_numpy(dtype=bool)\nfast4 = journeys4.within_4h.to_numpy(dtype=bool) & complete4\nno4 = journeys4.no_dispatch.to_numpy(dtype=bool)\nfallback4 = np.flatnonzero(no4)\nrequire4(len(fallback4) == C4 and np.unique(cohort_idx4[fallback4]).size == C4,\n         "Each cohort must have exactly one no-dispatch journey.")\nfallback4 = fallback4[np.argsort(cohort_idx4[fallback4])]\nfor name4 in ("journey_movements", "node_occupancy", "pt_segment_use", "vehicle_use"):\n    require4(tables4[name4].journey_id.isin(ji4).all(), f"Unknown journey in {name4}")\n\ndef minutes4(end, start):\n    return (pd.to_datetime(end) - pd.to_datetime(start)).dt.total_seconds().div(60).fillna(0).to_numpy()\n\ntime4 = minutes4(journeys4.final_transport_arrival, journeys4.release_time)\nhandling4 = minutes4(journeys4.final_handling_finish, journeys4.release_time)\nmoves4 = tables4["journey_movements"]\nrequire4(np.isfinite(moves4.distance_m).all() and (moves4.distance_m >= 0).all(), "Invalid journey distance.")\ndef movement_km4(values):\n    return np.bincount(moves4.journey_id.map(ji4), weights=values, minlength=J4) / 1000\n\nroadmask4 = moves4.vehicle_type.isin(("TRUCK", "VAN"))\ncertified_roads4 = moves4.loc[roadmask4]\ndef period_clock4(column):\n    return pd.to_datetime(column, utc=True).dt.tz_convert("Asia/Tokyo").dt.tz_localize(None)\nrequire4((certified_roads4.departure_time >= period_clock4(certified_roads4.road_period_start_datetime)).all()\n         and (certified_roads4.departure_time <= certified_roads4.arrival_time).all()\n         and (certified_roads4.arrival_time < period_clock4(certified_roads4.road_period_end_datetime)).all(),\n         "A road movement violates its certified operating period.")\nroad_parcel_km4 = movement_km4(moves4.distance_m.where(roadmask4, 0))\nbus_parcel_km4 = movement_km4(moves4.pt_bus_distance_m.fillna(0))\ntrain_parcel_km4 = movement_km4(moves4.pt_train_distance_m.fillna(0))\nwalk_parcel_km4 = np.maximum(0, movement_km4(moves4.distance_m) - road_parcel_km4\n                             - bus_parcel_km4 - train_parcel_km4)\n\ndef sparse4(entries, rows, columns):\n    if not entries:\n        return coo_matrix((rows, columns), dtype=float).tocsr()\n    row, col, val = zip(*entries)\n    return coo_matrix((val, (row, col)), shape=(rows, columns)).tocsr()\n\nresource_entries4, limits4, resource_keys4, supply_rows4 = [], [], [], []\ndef resource4(key, capacity, counts, passenger=False):\n    require4(np.isfinite(capacity) and capacity >= 0, f"Invalid capacity: {key}")\n    idx = len(limits4)\n    limits4.append(float(capacity))\n    resource_keys4.append(key)\n    resource_entries4.extend((idx, int(j), n) for j, n in counts.items())\n    if passenger:\n        supply_rows4.append(idx)\n\n# A half-open interval consumes storage at every occupancy start within it.\nfor node4, group4 in tables4["node_occupancy"].groupby("node_id", sort=False):\n    require4(group4.node_capacity.nunique(dropna=False) == 1, f"Conflicting facility capacity: {node4}")\n    starts4 = np.sort(group4.occupancy_start_time.unique())\n    occupancy4 = defaultdict(Counter)\n    for r4 in group4.itertuples(index=False):\n        a4, b4 = np.searchsorted(starts4, [np.datetime64(r4.occupancy_start_time),\n                                          np.datetime64(r4.occupancy_end_time)])\n        for k4 in range(a4, b4):\n            occupancy4[k4][ji4[r4.journey_id]] += 1\n    for k4, counts4 in occupancy4.items():\n        resource4(f"FAC::{node4}::{starts4[k4]}", group4.node_capacity.iloc[0], counts4)\n\npt4 = tables4["pt_segment_use"].copy()\nptmeta4 = {}\nfor key4, group4 in pt4.groupby("pt_resource_id", sort=False):\n    r4 = next(group4.itertuples(index=False))\n    require4(group4.segment_capacity.nunique(dropna=False) == 1, f"Conflicting PT capacity: {key4}")\n    ptmeta4[key4] = r4\n    resource4(key4, r4.segment_capacity, Counter(group4.journey_id.map(ji4)))\nactual_pt4 = journeys4.journey_id.isin(pt4.journey_id).to_numpy()\npt_credit4 = actual_pt4 & complete4\n\n# Step 2M has distances for whole boarded legs. Split each leg across its elementary\n# segments by scheduled running time. Take the median estimate for repeated segments.\nsegment_km4 = {}\nif ptmeta4:\n    source_pt4 = pt_source4.assign(pt_resource_id="PT::" + pt_source4.pt_capacity_resource_key.astype(str))\n    join4 = ["route_candidate_id", "exact_boarded_ride_id"]\n    source_pt4 = source_pt4.merge(\n        legs4[legs4["mode"].isin(("BUS", "TRAIN", "RAIL"))][join4 + ["distance_m"]],\n        on=join4, how="left", validate="many_to_one")\n    source_pt4["_weight"] = (source_pt4.scheduled_arrival_seconds - source_pt4.scheduled_departure_seconds).clip(lower=1)\n    source_pt4["_km"] = (source_pt4.distance_m / 1000 * source_pt4["_weight"]\n                         / source_pt4.groupby(join4)["_weight"].transform("sum"))\n    segment_km4 = source_pt4.groupby("pt_resource_id")["_km"].median().to_dict()\n    require4(all(np.isfinite(segment_km4.get(k, np.nan)) and segment_km4[k] >= 0 for k in ptmeta4),\n             "A used PT segment has no Step 2M distance reference.")\n\n# Step 3 permits one continuous passenger block. Use its full timed PT chain as a\n# shared pool across journeys and carriers, including chains with a transfer.\nuniverse_segments4 = PT_UNIVERSE_SEGMENTS\nuniverse_chains4 = PT_UNIVERSE_CHAINS\npath_journeys4 = defaultdict(Counter)\nfor journey4, group4 in pt4.groupby("journey_id", sort=False):\n    sequence4 = group4.sort_values(["scheduled_departure_time", "scheduled_arrival_time",\n                                    "from_stop_sequence"], kind="stable")\n    chain4 = tuple(sequence4.pt_resource_id)\n    path_journeys4[chain4][ji4[journey4]] = 1\n# Allocate the compatible half once. A destination\'s weight is independent of the\n# number of retained paths to it. Split the destination total among its timed paths.\npool_info4, by_origin4 = {}, defaultdict(lambda: defaultdict(list))\nfor chain4 in universe_chains4:\n    first4, last4 = universe_segments4[chain4[0]], universe_segments4[chain4[-1]]\n    origin4 = (("BusToei", raw4(first4.from_stop_id)) if first4.feed_id == "BusToei"\n               else station_for4.get((first4.feed_id, raw4(first4.from_stop_id))))\n    destination4 = (("BusToei", raw4(last4.to_stop_id)) if last4.feed_id == "BusToei"\n                    else station_for4.get((last4.feed_id, raw4(last4.to_stop_id))))\n    start4 = pd.Timestamp(first4.scheduled_departure_time)\n    end4 = pd.Timestamp(last4.scheduled_arrival_time)\n    duration4 = max(0.0, (end4 - start4).total_seconds() / 60)\n    ob4, db4 = (origin4,start4.floor("30min")), (destination4,end4.floor("30min"))\n    pool_info4[chain4] = ob4, db4\n    bus_covered4 = bus_eligible_trips4 is None or all(\n        universe_segments4[s].feed_id != "BusToei"\n        or raw4(universe_segments4[s].gtfs_trip_id) in bus_eligible_trips4 for s in chain4)\n    if origin4 is not None and destination4 is not None and bus_covered4:\n        by_origin4[ob4][destination4].append((chain4,duration4))\n\ndef boarding_window4(station, bucket):\n    if station[0] != "BusToei":\n        return boardings4.get(station, 0) / (2 * SERVICE_HOURS4)\n    if bus_source4 == "stop_observations_uniform_time":\n        return bus_stop_boardings4.get(station[1], 0) / (2 * SERVICE_HOURS4)\n    return bus_window_boardings4.get((station[1], bucket.hour * 2 + bucket.minute // 30),0)\n\ndef arrival_window4(station, bucket):\n    # P2: arrivals per 30-min window. Rail uses its uniform rider rate; bus uses timetabled alightings.\n    if station[0] != "BusToei":\n        return boardings4.get(station, 0) / (2 * SERVICE_HOURS4)\n    if bus_source4 == "stop_observations_uniform_time":\n        return bus_stop_alightings4.get(station[1], 0) / (2 * SERVICE_HOURS4)\n    return bus_window_alightings4.get((station[1], bucket.hour * 2 + bucket.minute // 30),0)\n\npool_load4 = dict.fromkeys(universe_chains4, 0.0)\nincoming4 = Counter()\nfor ob4, groups4 in by_origin4.items():\n    origin4, bucket4 = ob4\n    # Distribute only over downstream stops on the validated timed paths.\n    weights4 = {\n        # P2: bus stops are weighted by their daily alightings, like rail stations by riders.\n        # (Before, every bus stop had weight 1.0, so rail stations took almost all the share.)\n        d: ((bus_stop_alightings4.get(d[1], 0) if d[0] == "BusToei" else boardings4.get(d, 0))\n            * np.exp(-min(t for _,t in options) / DESTINATION_DECAY_MIN4))\n        for d, options in groups4.items()\n    }\n    total_weight4 = sum(weights4.values())\n    if not total_weight4:\n        continue\n    eligible4 = ELIGIBLE_BOARDER_SHARE4 * boarding_window4(origin4, bucket4)  # ASSUMPTION, see Step 4A.\n    for destination4, choices4 in groups4.items():\n        path_weight4 = np.exp(-np.asarray([duration for _,duration in choices4]) / DESTINATION_DECAY_MIN4)\n        share4 = eligible4 * weights4[destination4] / total_weight4\n        for (chain4,_), fraction4 in zip(choices4,path_weight4 / path_weight4.sum()):\n            pool_load4[chain4] = share4 * float(fraction4)\n            incoming4[pool_info4[chain4][1]] += pool_load4[chain4]\n\nestimated_load4, path_export4 = Counter(), []\nfor index4, chain4 in enumerate(universe_chains4):\n    ob4, db4 = pool_info4[chain4]\n    load4 = pool_load4[chain4]\n    if load4 and incoming4[db4] > 0:\n        # P2: cap arrivals at bus stops too (before, only rail stations were capped).\n        arrival_cap4 = arrival_window4(*db4)\n        load4 *= min(1.0, arrival_cap4 / incoming4[db4])\n    for segment4, repeats4 in Counter(chain4).items():\n        estimated_load4[segment4] += load4 * repeats4\n    if chain4 not in path_journeys4:\n        continue\n    resource4(f"PASSENGER_PATH::{index4}", load4, path_journeys4[chain4], passenger=True)\n    path_export4.append(dict(path=index4, origin_group=str(ob4[0]), destination_group=str(db4[0]),\n                             departure_bucket=ob4[1], arrival_bucket=db4[1],\n                             segments="|".join(chain4), modeled_passengers=load4,\n                             modes="|".join(sorted({ptmeta4[s].transport_mode for s in chain4}))))\n\nwalk_only4 = np.flatnonzero(journeys4.passenger_task_used.to_numpy(dtype=bool) & ~actual_pt4)\nif len(walk_only4):\n    resource4("WALK_ONLY_PASSENGER_SUPPLY_UNAVAILABLE", 0, Counter(walk_only4))\n\nR4 = sparse4(resource_entries4, len(limits4), J4)\nlimits4 = np.asarray(limits4, dtype=float)\nsupply_rows4 = np.asarray(supply_rows4, dtype=int)\npd.DataFrame(path_export4).to_csv(output4 / "estimated_passenger_paths.csv", index=False)\n\n# Use the project\'s passenger-km factors to estimate the service emissions\n# attributed to the modeled riders on each candidate-network segment.\npt_keys4 = list(ptmeta4)\npi4 = {key: i for i, key in enumerate(pt_keys4)}\nP4 = sparse4([(pi4[k], ji4[j], 1) for k, j in zip(pt4.pt_resource_id, pt4.journey_id)],\n             len(pt_keys4), J4)\npt_load4 = np.asarray([estimated_load4[k] for k in pt_keys4])\npt_unit_kg4 = np.asarray([segment_km4[k] * PT_KG_PER_PASSENGER_KM4[ptmeta4[k].transport_mode]\n                          for k in pt_keys4])\npt_service_kg4 = pt_load4 * pt_unit_kg4\npt_emissions_basis4 = ["estimated_candidate_riders"] * len(pt_keys4)\nif PT_SERVICE4.is_file():\n    measurements4 = pd.read_csv(PT_SERVICE4, dtype={"segment": str})\n    require4(measurements4.segment.is_unique, "Duplicate PT emissions observation.")\n    for r4 in measurements4.itertuples(index=False):\n        if r4.segment not in pi4:\n            continue\n        k4 = pi4[r4.segment]\n        require4(np.isfinite(r4.passengers) and r4.passengers > 0\n                 and np.isfinite(r4.service_kg) and r4.service_kg >= 0,\n                 f"Invalid PT emissions observation: {r4.segment}")\n        pt_load4[k4] = r4.passengers\n        pt_service_kg4[k4] = r4.service_kg\n        pt_unit_kg4[k4] = r4.service_kg / r4.passengers\n        pt_emissions_basis4[k4] = "supplied_segment_totals"\n        # Cap parcel counts by the supplied number of passengers physically on board.\n        limits4[resource_keys4.index(r4.segment)] = min(\n            limits4[resource_keys4.index(r4.segment)], r4.passengers)\n# Cap the known physical segment row by its modeled or supplied onboard count, in whole riders.\ndef onboard_cap4(load):\n    # Modeled rider counts are expected values spread from route-level boardings, so most\n    # bus segments have well under 1 modeled rider. Rounding down set every bus segment to 0\n    # and no bus could carry a parcel. Round up instead: a segment with any modeled rider\n    # takes parcels up to the next whole rider. ASSUMPTION; the passenger-path slots below\n    # still limit the total number of carriers.\n    return np.ceil(np.maximum(np.asarray(load, dtype=float) - EPS4, 0))\n\nfor k4, load4 in zip(pt_keys4, pt_load4):\n    r4 = resource_keys4.index(k4)\n    limits4[r4] = min(limits4[r4], float(onboard_cap4(load4)))\n# pt_service_kg4 is the CO2 of all modeled riders on every PT segment of the pool. It does\n# not depend on the allocation, so Step 4D reports it apart from the parcel emissions.\nparcel_pt_kg4 = np.asarray(P4.T @ pt_unit_kg4).ravel()\n\n# Certified exact timed road movements consolidate within the same carrier.\nvehicle4 = tables4["vehicle_use"].merge(\n    moves4[roadmask4][["journey_id", "movement_id", "departure_time", "arrival_time", "distance_m",\n                      "road_actual_departure_certified"]],\n    left_on=["journey_id", "movement_id", "resource_start_time", "resource_end_time"],\n    right_on=["journey_id", "movement_id", "departure_time", "arrival_time"],\n    how="left", validate="one_to_one")\nrequire4(len(vehicle4) == int(roadmask4.sum())\n         and vehicle4.road_actual_departure_certified.eq(True).all(),\n         "An allocated road leg would lack an exact timed certificate.")\ndispatch_keys4, dispatch_capacity4, dispatch_km4, dispatch_kg4, dispatch_entries4 = [], [], [], [], []\nfor key4, group4 in vehicle4.groupby(["fleet_operator_company", "vehicle_type", "movement_id",\n                                     "departure_time", "arrival_time"], sort=False):\n    require4(group4.vehicle_capacity.nunique(dropna=False) == 1 and group4.distance_m.nunique(dropna=False) == 1,\n             f"Conflicting certified dispatch attributes: {key4}")\n    idx4 = len(dispatch_keys4)\n    dispatch_keys4.append(key4)\n    dispatch_capacity4.append(group4.vehicle_capacity.iloc[0])\n    dispatch_km4.append(group4.distance_m.iloc[0] / 1000)\n    dispatch_kg4.append(dispatch_km4[-1] * ROAD_KG_PER_VEHICLE_KM4[key4[1]])\n    dispatch_entries4.extend((idx4, j, n) for j, n in Counter(group4.journey_id.map(ji4)).items())\nV4 = sparse4(dispatch_entries4, len(dispatch_keys4), J4)\ndispatch_capacity4, dispatch_km4, dispatch_kg4 = map(np.asarray, (dispatch_capacity4, dispatch_km4, dispatch_kg4))\nrequire4(np.isfinite(dispatch_capacity4).all() and (dispatch_capacity4 > 0).all(), "Invalid road payload.")\nD4 = sparse4([(c, j, 1) for j, c in enumerate(cohort_idx4)], C4, J4)\nrequire4(R4[:, fallback4].nnz == 0 and V4[:, fallback4].nnz == 0,\n         "The certified fallback is expected to be a virtual hold.")\npd.DataFrame({"journeys": np.asarray(D4.sum(axis=1)).ravel(),\n              "complete": np.asarray(D4 @ complete4.astype(int)).ravel(),\n              "complete_using_pt": np.asarray(D4 @ pt_credit4.astype(int)).ravel(),\n              "cohort_id": coh4.cohort_id}).to_csv(output4 / "cohort_profile.csv", index=False)\nprint(f"{R4.shape[0]:,} shared resource rows | {V4.shape[0]:,} timed road dispatch keys | "\n      f"{len(path_journeys4):,} passenger paths, {sum(v > EPS4 for v in pool_load4.values()):,} with modeled supply")\n', only_missing=True)
+run_step4_stage('4C', '''
+# Step 4C — Train and evaluate the attention policy on full scenario instances
+import copy
+import time
+from dataclasses import dataclass
+
+from scipy.sparse import vstack
+from rl4co.envs.common import RL4COEnvBase
+from tensordict import TensorDict
+from torch import nn
+from torch.distributions import Categorical
+
+@dataclass
+class Case4:
+    scenario: str
+    rate: float
+    demand: np.ndarray
+    upper: np.ndarray
+    capacity: np.ndarray
+    pt_min: int
+    service: float = np.nan
+    kind: str = "policy"
+    reference_kg: float = np.nan  # Greedy emissions on a practice case; scales reward4.
+
+path_modes4 = np.asarray([r["modes"] for r in path_export4], dtype=object)
+require4(len(path_modes4) == len(supply_rows4), "Passenger paths and supply rows are not aligned.")
+
+def passenger_slots4(loads, rate, supply_scale=1.0):
+    # Expected carriers per path = modeled riders x participation x scale. Round down, then
+    # give each mode (bus, train, bus+train) its remaining slots on the paths with the
+    # largest remainders, so every mode keeps its total. Rounding each path on its own
+    # (half-up) set every bus path to 0: each bus path has well under half a carrier.
+    expected = np.asarray(loads, dtype=float) * rate * supply_scale
+    slots = np.floor(expected + EPS4)
+    for mode in (np.unique(path_modes4) if len(path_modes4) else []):
+        index = np.flatnonzero(path_modes4 == mode)
+        missing = int(np.floor(expected[index].sum() + 0.5 + EPS4)) - int(slots[index].sum())
+        if missing > 0:
+            remainder = expected[index] - slots[index]
+            order = index[np.lexsort((index, -remainder))]
+            slots[order[:missing]] += 1
+    return slots
+
+def make_case4(scenario, rate, *, demand=None, supply_scale=1.0, kind="policy"):
+    metadata = manifest4["scenarios"][scenario]
+    eligible = journeys4[f"eligible_{scenario.lower()}"].to_numpy(dtype=bool).copy()
+    if not metadata["allow_multimodal"]:
+        eligible &= ~actual_pt4
+    require4(eligible[fallback4].all(), "A scenario blocks a virtual fallback.")
+    capacity = limits4.copy()
+    # P1: whole carrying slots per passenger path, keeping each mode's total (see
+    # passenger_slots4). Capacity only; demand uses whole_parcel_demand4 from Step 4B.
+    capacity[supply_rows4] = passenger_slots4(capacity[supply_rows4], rate, supply_scale)
+    demand = demand4 if demand is None else demand
+    return Case4(scenario, rate, demand, demand[cohort_idx4] * eligible, capacity,
+                 int(np.ceil(demand.sum() * metadata["multimodal_target_share"] - 1e-10)), kind=kind)
+
+# P1: expected carriers and whole carrying slots per mode.
+for rate_p1_ in RATES4:
+    base_p1_ = limits4[supply_rows4] * rate_p1_
+    slots_p1_ = passenger_slots4(limits4[supply_rows4], rate_p1_)
+    by_mode_p1_ = {str(m): int(slots_p1_[path_modes4 == m].sum()) for m in np.unique(path_modes4)} if len(path_modes4) else {}
+    print(f"[P1] participation {rate_p1_:.0%}: expected carriers {base_p1_.sum():,.1f} -> "
+          f"carrying slots {int(slots_p1_.sum()):,} by mode {by_mode_p1_}")
+
+def case_key4(c):
+    service = str(int(c.service)) if np.isfinite(c.service) else "free"
+    return f"{c.kind}-{c.scenario}-p{round(100*c.rate):02d}-d{service}"
+
+def passenger_summary4(case):
+    compatible = np.asarray(R4[supply_rows4] @ (case.upper > 0)).ravel() > 0
+    loads = limits4[supply_rows4]
+    caps = case.capacity[supply_rows4]
+    modes = [r["modes"] for r in path_export4]
+    result = {"modeled_passenger_trips": float(loads[compatible].sum()),
+              "expected_carriers": float(loads[compatible].sum() * case.rate),
+              "carrying_opportunities": int(caps[compatible].sum()),
+              "bus_boarding_source": bus_source4}
+    # Categories are mutually exclusive, including passenger paths with a transfer.
+    for name, mask in (("bus",["BUS" == m for m in modes]),
+                       ("train",["TRAIN" == m for m in modes]),
+                       ("bus_train",["BUS|TRAIN" == m for m in modes])):
+        group = compatible & np.asarray(mask,dtype=bool)
+        result[f"modeled_passenger_trips_{name}"] = float(loads[group].sum())
+        result[f"carrying_opportunities_{name}"] = int(caps[group].sum())
+    return result
+
+
+r_columns4, v_columns4 = R4.tocsc(), V4.tocsc()
+def incidences4(matrix):
+    return [(matrix.indices[a:b], matrix.data[a:b]) for a, b in zip(matrix.indptr[:-1], matrix.indptr[1:])]
+r_by_j4, v_by_j4 = incidences4(r_columns4), incidences4(v_columns4)
+journeys_by_c4 = [D4.indices[a:b] for a, b in zip(D4.indptr[:-1], D4.indptr[1:])]
+
+def vehicle_count4(load):
+    return np.ceil(np.maximum(load - EPS4, 0) / dispatch_capacity4)
+
+class AllocationEnv4(RL4COEnvBase):
+    name = "cbd_parcel_allocation"
+
+    def __init__(self, case, seed):
+        super().__init__(check_solution=False, seed=seed, allow_done_after_reset=True)
+        self.case = case
+        self.order = np.random.default_rng(seed).permutation(C4)
+
+    def _set_seed(self, seed):
+        self.rng = torch.Generator().manual_seed(seed)
+        return seed
+
+    def _reset(self, td=None, batch_size=None):
+        self.x = np.zeros(J4, dtype=np.int64)
+        self.demand_left = self.case.demand.copy()
+        self.resource_left = self.case.capacity.copy()
+        self.road_load = np.zeros(V4.shape[0])
+        self.pt_done = self.same_done = 0.0
+        self.phase = 0 if self.case.pt_min > EPS4 else 1
+        self.offset = 0
+        self.used = set()
+        self.halved = set()
+        return self.observe()
+
+    def observe(self):
+        # PT first, then fill same-day service. Each pass visits every cohort.
+        # Partial options are available to the exact model and via the optional
+        # third pass, whose emissions cost can discourage moving unmet demand.
+        while self.phase < 3:
+            block = self.order[self.offset:self.offset + COHORT_WINDOW4]
+            if len(block) == 0 or (self.phase == 0 and self.pt_done >= self.case.pt_min - EPS4) or (
+                    self.phase == 1 and self.same_done >= self.case.service - EPS4):
+                self.phase += 1
+                self.offset = 0
+                self.used.clear()
+                self.halved.clear()
+                continue
+            features, choices = [], []
+            for c in block:
+                if self.demand_left[c] <= EPS4:
+                    continue
+                for j in journeys_by_c4[c]:
+                    if j in self.used or no4[j]:
+                        continue
+                    if self.phase == 0 and not pt_credit4[j]:
+                        continue
+                    if self.phase == 1 and not same4[j]:
+                        continue
+                    if self.phase == 2 and complete4[j]:
+                        continue
+                    rr, coef = r_by_j4[j]
+                    maximum = min(self.demand_left[c], self.case.upper[j] - self.x[j])
+                    if len(rr):
+                        maximum = min(maximum, np.min(self.resource_left[rr] / coef))
+                    if same4[j]:
+                        maximum = min(maximum, self.case.service - self.same_done)
+                    if self.phase == 0:
+                        maximum = min(maximum, self.case.pt_min - self.pt_done)
+                    maximum = int(np.floor(maximum + EPS4))
+                    if maximum <= 0:
+                        continue
+                    vk, vc = v_by_j4[j]
+                    choices_q = (maximum,) if j in self.halved or maximum == 1 else (maximum // 2, maximum)
+                    for q in choices_q:
+                        new = vehicle_count_local4(self.road_load[vk] + q * vc, vk)
+                        old = vehicle_count_local4(self.road_load[vk], vk)
+                        kg = float(dispatch_kg4[vk] @ (new - old) + parcel_pt_kg4[j] * q)
+                        features.append([q / 1000, maximum / 1000, self.demand_left[c] / 1000,
+                                         float(pt_credit4[j]), float(same4[j]), float(fast4[j]),
+                                         time4[j] / 240, road_parcel_km4[j] / 20,
+                                         (bus_parcel_km4[j] + train_parcel_km4[j]) / 20, kg / max(q, EPS4),
+                                         max(0, self.case.pt_min - self.pt_done) / total4,
+                                         max(0, self.case.service - self.same_done) / total4])
+                        choices.append((j, q, q == maximum))
+            if choices:
+                if self.phase == 2:
+                    features.append([0.0] * 12)
+                    choices.append((-1, 0, False))  # Skip optional safe partials in this window.
+                self.choices = choices
+                return TensorDict({"features": torch.tensor(np.asarray(features), dtype=torch.float32),
+                                   "done": torch.tensor(False)}, batch_size=[])
+            self.offset += COHORT_WINDOW4
+            self.used.clear()
+        self.repair_same_day()  # P3: close the gap to the exact same-day count L.
+        self.x[fallback4] = np.maximum(self.demand_left, 0).astype(np.int64)
+        return TensorDict({"done": torch.tensor(True)}, batch_size=[])
+
+    def _step(self, td):
+        j, q, full = self.choices[int(td["action"])]
+        if j == -1:
+            self.offset += COHORT_WINDOW4
+            self.used.clear()
+            return self.observe()
+        if full:
+            self.used.add(j)
+        else:
+            self.halved.add(j)
+        self.x[j] += q
+        self.demand_left[cohort_idx4[j]] -= q
+        rr, rc = r_by_j4[j]
+        self.resource_left[rr] -= q * rc
+        vk, vc = v_by_j4[j]
+        self.road_load[vk] += q * vc
+        self.pt_done += q * pt_credit4[j]
+        self.same_done += q * same4[j]
+        return self.observe()
+
+    def _get_reward(self, td, actions=None):
+        return torch.tensor(reward4(self.case, self.x))
+
+    def apply4(self, j, q):
+        # Add q parcels to journey j (q < 0 removes them) and update every running total.
+        self.x[j] += q
+        self.demand_left[cohort_idx4[j]] -= q
+        rr, rc = r_by_j4[j]
+        self.resource_left[rr] -= q * rc
+        vk, vc = v_by_j4[j]
+        self.road_load[vk] += q * vc
+        self.pt_done += q * pt_credit4[j]
+        self.same_done += q * same4[j]
+
+    def repair_room4(self, j, k):
+        # Largest q that can move from source j (-1 = unallocated demand) to same-day journey k
+        # without breaking any shared capacity. Resources used by both only count the net change.
+        delta = {}
+        rr, rc = r_by_j4[k]
+        for r, v in zip(rr, rc):
+            delta[r] = delta.get(r, 0.0) + v
+        if j != -1:
+            rr, rc = r_by_j4[j]
+            for r, v in zip(rr, rc):
+                delta[r] = delta.get(r, 0.0) - v
+        room = self.case.upper[k] - self.x[k]
+        for r, v in delta.items():
+            if v > EPS4:
+                room = min(room, self.resource_left[r] / v)
+        return int(np.floor(room + EPS4))
+
+    def repair_same_day(self):
+        # P3: feasibility repair toward the exact same-day count L (case.service).
+        # Construction never overshoots L (every same-day choice is capped by L - same_done),
+        # but it can stop short. Move parcels of the same cohort from unallocated demand or
+        # non-same-day journeys onto its same-day journeys with spare capacity, keeping the PT
+        # minimum. It runs inside the environment, so greedy and RL4CO get the identical repair.
+        if getattr(self, "repaired", False) or not np.isfinite(self.case.service):
+            return
+        self.repaired = True
+        progress = True
+        while progress and self.case.service - self.same_done >= 1 - EPS4:
+            progress = False
+            for c in self.order:
+                targets = [k for k in journeys_by_c4[c] if same4[k] and not no4[k]]
+                if not targets:
+                    continue
+                sources = [-1] + [j for j in journeys_by_c4[c] if self.x[j] > 0 and not same4[j]]
+                for j in sources:
+                    for k in targets:
+                        gap = int(np.floor(self.case.service - self.same_done + EPS4))
+                        have = int(np.floor(self.demand_left[c] + EPS4)) if j == -1 else int(self.x[j])
+                        if gap <= 0 or have <= 0:
+                            break
+                        q = min(have, gap, self.repair_room4(j, k))
+                        if j != -1 and pt_credit4[j] and not pt_credit4[k]:
+                            # Never drop below the PT minimum to gain same-day parcels.
+                            q = min(q, int(np.floor(self.pt_done - self.case.pt_min + EPS4)))
+                        if q <= 0:
+                            continue
+                        if j != -1:
+                            self.apply4(j, -q)
+                        self.apply4(k, q)
+                        progress = True
+
+def vehicle_count_local4(load, keys):
+    return np.ceil(np.maximum(load - EPS4, 0) / dispatch_capacity4[keys])
+
+def emissions4(x):
+    return float(parcel_pt_kg4 @ x + dispatch_kg4 @ vehicle_count4(V4 @ x))
+
+def reward4(case, x):
+    # Rescaled. Same trade-off as before: one missed same-day or PT parcel costs as much
+    # as 80 kg CO2. The total is now divided by the case's reference emissions (greedy on
+    # the same practice case) instead of 20 x total parcels, so greedy scores about -1 and
+    # policy differences show up as a few percent instead of about 0.01 %.
+    # Cases without a reference (the official S1-S8 cases) keep the old scale.
+    same_gap = max(0, case.service - float(same4 @ x))
+    pt_gap = max(0, case.pt_min - float(pt_credit4 @ x))
+    scale = case.reference_kg if np.isfinite(case.reference_kg) and case.reference_kg > 0 else 20.0 * total4
+    return -(80.0 * (same_gap + pt_gap) + emissions4(x)) / scale
+
+class AttentionAllocation4(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Linear(12, MODEL_DIM)
+        self.attention = nn.MultiheadAttention(MODEL_DIM, MODEL_HEADS, dropout=MODEL_DROPOUT, batch_first=True)
+        self.norm = nn.LayerNorm(MODEL_DIM)
+        self.score = nn.Linear(MODEL_DIM, 1)
+
+    def forward(self, features, mask=None):
+        if features.ndim == 2:
+            values = self.embed(features)[None, :, :]
+            context, _ = self.attention(values.mean(1, keepdim=True), values, values, need_weights=False)
+            return self.score(self.norm(values + context)).flatten()
+        values = self.embed(features)
+        valid = mask.unsqueeze(-1)
+        query = (values * valid).sum(1, keepdim=True) / valid.sum(1, keepdim=True)
+        context, _ = self.attention(query, values, values, key_padding_mask=~mask, need_weights=False)
+        return self.score(self.norm(values + context)).squeeze(-1).masked_fill(~mask, -torch.inf)
+
+
+@torch.inference_mode()
+def evaluate_cases4(cases, seeds, policy):
+    if DEVICE4.type != "cuda" or len(cases) < 2:
+        return [rollout4(case, seed, policy)[1] for case, seed in zip(cases, seeds)]
+    envs = [AllocationEnv4(case, seed) for case, seed in zip(cases, seeds)]
+    states = [env.reset(TensorDict({"instance": torch.tensor(0)}, batch_size=[]), batch_size=[])
+              for env in envs]
+    while True:
+        active = [index for index, state in enumerate(states) if not bool(state["done"])]
+        if not active:
+            return [reward4(case, env.x) for case, env in zip(cases, envs)]
+        # Keep variable-length feasible choices separate for each environment.
+        for start in range(0, len(active), 4):
+            indices = active[start:start + 4]
+            features = [states[index]["features"] for index in indices]
+            padded = nn.utils.rnn.pad_sequence(features, batch_first=True).to(DEVICE4)
+            lengths = torch.tensor([len(row) for row in features], device=DEVICE4)
+            mask = torch.arange(padded.size(1), device=DEVICE4)[None, :] < lengths[:, None]
+            actions = policy(padded, mask).argmax(-1).cpu()
+            for index, action in zip(indices, actions):
+                td = states[index].set("action", action)
+                states[index] = envs[index].step(td)["next"]
+
+
+
+def rollout4(case, seed, model=None, sample=False, first=None):
+    env = AllocationEnv4(case, seed)
+    td = env.reset(TensorDict({"instance": torch.tensor(0)}, batch_size=[]), batch_size=[])
+    decisions = 0
+    while not bool(td["done"]):
+        feats = td["features"]
+        if first is not None:
+            action = torch.tensor(first)
+            first = None
+        elif model is None:
+            # Capacity-aware greedy uses the same action eligibility and quantity choices.
+            f = feats.numpy()
+            best = np.lexsort((f[:, 6], -f[:, 0], f[:, 9], -f[:, 4], -f[:, 3]))[0]
+            if env.phase == 2:
+                best = len(feats) - 1
+            action = torch.tensor(best)
+        else:
+            with torch.set_grad_enabled(sample):
+                logits = model(feats.to(DEVICE4))
+                dist = Categorical(logits=logits)
+                action = dist.sample() if sample else logits.argmax()
+                if sample:
+                    # Save the trajectory score gradient without retaining the whole graph.
+                    (-dist.log_prob(action)).backward()
+                    decisions += 1
+            action = action.detach().cpu()
+        td["action"] = action
+        td = env.step(td)["next"]
+        if not sample:
+            decisions += 1
+    return env.x, reward4(case, env.x), decisions
+
+
+def allocation_checkpoint_plain4(value):
+    # Reward calculations can return NumPy scalars. Save metadata as ordinary
+    # Python numbers so future restricted checkpoint loads need no NumPy globals.
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {allocation_checkpoint_plain4(key): allocation_checkpoint_plain4(item)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [allocation_checkpoint_plain4(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(allocation_checkpoint_plain4(item) for item in value)
+    return value
+
+
+def load_allocation_checkpoint4(path):
+    # Existing project checkpoints contain NumPy reward scalars. Keep PyTorch's
+    # restricted loader and allow only their numeric constructors during this load.
+    try:
+        from numpy._core.multiarray import scalar as numpy_scalar4
+    except ImportError:
+        from numpy.core.multiarray import scalar as numpy_scalar4
+    numeric_dtypes4 = {type(np.dtype(name)) for name in (
+        'bool', 'int8', 'int16', 'int32', 'int64',
+        'uint8', 'uint16', 'uint32', 'uint64', 'float16', 'float32', 'float64')}
+    allowed4 = [(numpy_scalar4, 'numpy._core.multiarray.scalar'),
+                (numpy_scalar4, 'numpy.core.multiarray.scalar'), np.dtype, *numeric_dtypes4]
+    existing4 = set(torch.serialization.get_safe_globals())
+    additions4 = [item for item in allowed4 if item not in existing4]
+    with torch.serialization.safe_globals(additions4):
+        saved4 = torch.load(path, map_location='cpu', weights_only=True)
+    return allocation_checkpoint_plain4(saved4)
+torch.manual_seed(SEED4)
+policy4 = AttentionAllocation4().to(DEVICE4)
+optimizer4 = torch.optim.Adam(policy4.parameters(), lr=MODEL_LR, weight_decay=0)
+training_started4 = time.perf_counter()
+
+def training_cases4():
+    # Fix disjoint case seeds. The official S1–S8 sweep uses the original demand.
+    pair_index4, pair_ids4 = pd.factorize(coh4.od_company_group_id.astype(str), sort=True)
+    cases = []
+    for index in range(sum(PRACTICE_CASES4)):
+        rng = np.random.default_rng(SEED4 + 10000 + index)
+        # One random factor (0.65-1.25) per OD-carrier pair, so a pair's 20 batches stay
+        # equal like the real demand; then the same three-step rounding as Step 4B.
+        factor = rng.uniform(0.65, 1.25, len(pair_ids4))[pair_index4]
+        demand = whole_parcel_demand4(unrounded_demand4 * factor, coh4)[0]
+        scenario = f"S{1+index%8}"
+        rate = RATES4[index%3] if int(scenario[1:]) > 2 else 0.0
+        case = make_case4(scenario, rate, demand=demand, supply_scale=rng.uniform(0.8,1.2), kind=f"sample{index:02d}")
+        case.pt_min = min(case.pt_min, int(case.capacity[supply_rows4].sum()))
+        case.service = int(demand.sum())
+        x, _, _ = rollout4(case, SEED4+index)
+        case.pt_min = int(pt_credit4 @ x)
+        case.service = int(same4 @ x)
+        case.reference_kg = max(emissions4(x), 1.0)
+        cases.append(case)
+    train_count, validation_count, _ = PRACTICE_CASES4
+    return (cases[:train_count], cases[train_count:train_count + validation_count],
+            cases[train_count + validation_count:])
+
+def allocation_training_identity4():
+    parameters = {
+        "version": "allocation-training-v3-mode-total-supply-rescaled-reward", "configuration": digest4(output4 / "run_configuration.json"),
+        "demand_rounding": DEMAND_ROUNDING4,
+        "pool_outputs": pool4["output_sha256"], "passenger_chains": PT_UNIVERSE_CHAINS,
+        "model": [MODEL_DIM, MODEL_HEADS, MODEL_DROPOUT, MODEL_LR, POMO_STARTS],
+    }
+    return hashlib.sha256(json.dumps(parameters, sort_keys=True).encode()).hexdigest()
+
+training_identity4 = allocation_training_identity4()
+training_file4 = output4 / ".step4c-training.pt"
+saved_training4 = (load_allocation_checkpoint4(training_file4)
+                   if training_file4.is_file() else {})
+if saved_training4.get("identity") != training_identity4:
+    saved_training4 = {}
+if not saved_training4 and legacy_training_matches4:
+    train_log = pd.read_csv(legacy_log4)
+    evaluation = pd.read_csv(legacy_test4)
+    if set(train_log["epoch"]) == set(range(1,EPOCHS4+1)) and len(evaluation) == (2 if MODE4=="pilot" else PRACTICE_CASES4[2]):
+        # Promote the already tested policy without running training again.
+        weights = torch.load(legacy_policy4, map_location="cpu", weights_only=True)
+        policy4.load_state_dict(weights)
+        saved_training4 = dict(identity=training_identity4, complete=True, best_state=weights,
+                               training_seconds=float("nan"))
+        pending = training_file4.with_suffix(".tmp")
+        torch.save(saved_training4, pending)
+        pending.replace(training_file4)
+if STEP4_POLICY_LOAD_ONLY and not saved_training4.get("complete"):
+    raise RuntimeError(f"Step 4C has not finished training for {POOL_LABEL4}. Run Step 4C to resume it.")
+
+if saved_training4.get("complete"):
+    policy4.load_state_dict(saved_training4["best_state"])
+    policy4.eval()
+    training_seconds4 = saved_training4["training_seconds"]
+    print(f"[RESUME] Loaded the completed Step 4C policy for {POOL_LABEL4}.", flush=True)
+else:
+
+    train4, validation4, test4 = training_cases4()
+    if MODE4 == "pilot":
+        train4, validation4, test4 = train4[:4], validation4[:2], test4[:2]
+    history4 = saved_training4.get('history', [])
+    best4 = saved_training4.get("best_score", -np.inf)
+    best_state4 = saved_training4.get("best_state")
+    first_epoch4 = saved_training4.get("epoch", 0)
+    prior_training_seconds4 = saved_training4.get("training_seconds", 0.0)
+    if first_epoch4:
+        policy4.load_state_dict(saved_training4["model"])
+        optimizer4.load_state_dict(saved_training4["optimizer"])
+        torch.random.set_rng_state(saved_training4["torch_rng"])
+        if DEVICE4.type == "cuda" and saved_training4["cuda_rng"]:
+            torch.cuda.set_rng_state_all(saved_training4["cuda_rng"])
+        print(f"[RESUME] Step 4C {POOL_LABEL4}: {first_epoch4}/{EPOCHS4} epochs saved.", flush=True)
+    rng4 = np.random.default_rng(SEED4)
+    if first_epoch4:
+        rng4.bit_generator.state = saved_training4["numpy_rng"]
+    parameters4 = list(policy4.parameters())
+
+    def save_training4(epoch, complete):
+        temporary = training_file4.with_suffix(".tmp")
+        record = dict(identity=training_identity4, epoch=epoch, complete=complete,
+                     model={k: v.detach().cpu() for k,v in policy4.state_dict().items()},
+                     optimizer=optimizer4.state_dict(), history=history4, best_score=best4,
+                     best_state=best_state4, numpy_rng=rng4.bit_generator.state,
+                     torch_rng=torch.random.get_rng_state(),
+                     cuda_rng=torch.cuda.get_rng_state_all() if DEVICE4.type == "cuda" else [],
+                     training_seconds=prior_training_seconds4 + time.perf_counter() - training_started4)
+        torch.save(allocation_checkpoint_plain4(record), temporary)
+        temporary.replace(training_file4)
+
+    if DEVICE4.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    for epoch4 in range(first_epoch4,EPOCHS4):
+        epoch_start4 = time.perf_counter()
+        policy4.train()
+        order4 = rng4.permutation(len(train4))
+        for offset4 in range(0, len(order4), 8):
+            batch4 = order4[offset4:offset4 + 8]
+            accumulated4 = [torch.zeros_like(p) for p in parameters4]
+            for index4 in batch4:
+                case = train4[index4]
+                seed = SEED4 + int(index4) + 1009 * epoch4
+                env = AllocationEnv4(case, seed)
+                td = env._reset()
+                count = 0 if bool(td["done"]) else min(POMO_STARTS, len(td["features"]))
+                if count < 2:
+                    continue
+                trajectories = []
+                for first in rng4.choice(len(td["features"]), size=count, replace=False):
+                    optimizer4.zero_grad(set_to_none=True)
+                    _, reward, steps = rollout4(case, seed, policy4, sample=True, first=int(first))
+                    grads = [torch.zeros_like(p) if p.grad is None else p.grad.detach().clone() for p in parameters4]
+                    trajectories.append((reward, steps, grads))
+                reference = float(np.mean([reward for reward, _, _ in trajectories]))
+                for reward, steps, grads in trajectories:
+                    if steps:
+                        weight = (reward-reference) / (count * len(batch4))
+                        for total, grad in zip(accumulated4, grads):
+                            total.add_(grad, alpha=weight)
+                    history4.append(dict(epoch=epoch4+1, case=case_key4(case), reward=reward,
+                                         baseline=reference, decisions=steps))
+            optimizer4.zero_grad(set_to_none=True)
+            for param, grad in zip(parameters4, accumulated4):
+                param.grad = grad
+            torch.nn.utils.clip_grad_norm_(parameters4, 1.0)
+            optimizer4.step()
+        policy4.eval()
+        score4 = float(np.mean(evaluate_cases4(validation4, range(SEED4, SEED4 + len(validation4)), policy4)))
+        if score4 > best4:
+            best4 = score4
+            best_state4 = {k:v.detach().cpu().clone() for k,v in policy4.state_dict().items()}
+            torch.save(best_state4, output4 / "policy.pt")
+        save_training4(epoch4+1, False)
+        pd.DataFrame(history4).to_csv(output4 / "training.csv", index=False)
+        peak4 = torch.cuda.max_memory_allocated() / 2**30 if DEVICE4.type == "cuda" else 0
+        print(f"Allocation epoch {epoch4+1}/{EPOCHS4} | validation {score4:.5f} | {time.perf_counter()-epoch_start4:.1f}s | GPU peak {peak4:.2f} GiB", flush=True)
+    policy4.load_state_dict(best_state4)
+    policy4.eval()
+    training_seconds4 = prior_training_seconds4 + time.perf_counter() - training_started4
+    test_rewards = evaluate_cases4(test4, range(SEED4+99000, SEED4+99000+len(test4)), policy4)
+    pd.DataFrame([dict(case=case_key4(case), reward=reward) for case,reward in zip(test4,test_rewards)]).to_csv(
+        output4 / "policy_test.csv", index=False)
+
+    save_training4(EPOCHS4, True)
+''')

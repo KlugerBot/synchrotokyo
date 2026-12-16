@@ -1,0 +1,570 @@
+# RESULTS - full cell copied from docs/RevRL4COCODE.txt, lines 68037-68603.
+# Replace the whole 'Results display' cell (under DIAGNOSTICS AND DEBUG) in Colab with this code.
+
+# Results display — paste into one Colab cell and run after any saved stage.
+import json
+import re
+import warnings
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from IPython.display import Markdown, display
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+warnings.filterwarnings("ignore", category=PendingDeprecationWarning)
+warnings.filterwarnings("ignore", message=r".*(?:deprecated|scheduled for removal|will be removed in a future).*", category=FutureWarning)
+
+PROJECT_RESULTS = Path(globals().get("STEP2_TEST_PROJECT_ROOT") or "/content/drive/MyDrive/PhDStage1Colab")
+STEP2_RESULTS_MODE = str(globals().get("step2_mode", "Full")).title()
+STEP4_RESULTS_MODE = str(globals().get("STEP4_MODE", "full")).lower()
+STEP4_RUN = None  # Optional Step 4 root folder (holds <pool>/, Results/ and RunIndex.csv).
+POOL_TO_PLOT = "RL4CO-RL4CO"  # First name is Step 2 screening. Second is Step 3 journey construction.
+SCENARIO_TO_PLOT = "S3"
+PARTICIPATION_TO_PLOT = 0.02
+METHOD_FOR_SCENARIOS = "milp_cold"
+SAVE_FIGURES = True  # Saves figures to Step4/Results/figures/.
+# S3-S8 cases shown in plots and paired comparisons. The cases without a PT target
+# are the main PT result; the target cases stay as a check (they are infeasible so far).
+PT_CASE_KIND = "diagnostic_no_target"
+
+ARMS = ("Baseline", "RL4CO")
+POOLS = tuple(f"{screening}-{journey}" for screening in ARMS for journey in ARMS)
+PRIMARY_POOL = "RL4CO-RL4CO"
+METHOD_NAMES = {"greedy": "Capacity-aware greedy", "rl4co": "RL4CO",
+                "milp_cold": "MILP cold", "milp_warm": "MILP + RL4CO start"}
+CASE_NAMES = {"policy": "Policy scenario", "diagnostic_no_target": "No PT target (main PT result)",
+              "unspecified": "Unspecified in saved export"}
+CASE_KEY = ["pool", "case", "case_kind"]
+PASSENGER_COLUMNS = {
+    "modeled_passenger_trips": "Compatible passenger trips",
+    "modeled_passenger_trips_bus": "Bus only trips",
+    "modeled_passenger_trips_train": "Train only trips",
+    "modeled_passenger_trips_bus_train": "Bus + train trips",
+    "expected_carriers": "Expected carriers (trips x participation)",
+    "carrying_opportunities": "Carrying opportunities",
+    "carrying_opportunities_bus": "Bus only places",
+    "carrying_opportunities_train": "Train only places",
+    "carrying_opportunities_bus_train": "Bus + train places",
+    "bus_boarding_source": "Bus ridership source",
+}
+
+if not PROJECT_RESULTS.is_dir() and not Path("/content/drive/MyDrive").is_dir():
+    from google.colab import drive
+    drive.mount("/content/drive")
+
+TEST_RESULTS = PROJECT_RESULTS / "0. TestRL4CO"
+STEP2_LEARNED = TEST_RESULTS / f"Step2{STEP2_RESULTS_MODE}-RL4CO-AttentionRollout"
+
+
+def newest_report(paths):
+    return max(paths, key=lambda path: path.stat().st_mtime_ns, default=None)
+
+
+def read_report(path):
+    if path is None or not path.is_file():
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+    except (pd.errors.ParserError, OSError) as exc:
+        print(f"Could not read {path.name}. Run the display again after the save finishes. {exc}")
+        return pd.DataFrame()
+
+
+def read_json_report(path):
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:
+        print(f"Could not read {path.name}: {exc}")
+        return {}
+
+
+def heading_report(title):
+    display(Markdown(f"### {title}"))
+
+
+def show_report(frame):
+    display(frame.style.format(precision=2, thousands=",", na_rep="—"))
+
+
+def show_columns(frame, columns):
+    names = {key: label for key, label in columns.items() if key in frame}
+    show_report(frame[list(names)].rename(columns=names))
+
+
+def yes_report(column):
+    return column.astype(str).str.lower().isin(("true", "1", "1.0"))
+
+
+def ratio_report(numerator, denominator):
+    return numerator / denominator.where(denominator.abs() > 1e-9)
+
+
+def plot_dir_report(pool):
+    # Step 4 layout: <Step 4 folder>/<pool>/, <Step 4 folder>/Results/, RunIndex.csv.
+    return run_report / pool
+
+
+def figure_report(fig, name, pool=None):
+    if SAVE_FIGURES and run_report is not None and run_report.is_dir():
+        destination = run_report / "Results" / "figures"
+        destination.mkdir(parents=True, exist_ok=True)
+        fig.savefig(destination / (f"{pool}_{name}.png" if pool else f"{name}.png"), dpi=220, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+
+
+def choose_run_report():
+    if STEP4_RUN is not None:
+        directory = Path(STEP4_RUN)
+        if not directory.is_dir():
+            raise FileNotFoundError(directory)
+        return directory
+    live = globals().get("STEP4_RUN_ROOT")
+    if live and Path(live).is_dir():
+        return Path(live)
+    root = TEST_RESULTS / ("Step4" if STEP4_RESULTS_MODE == "full" else "Step4Pilot")
+    return root if root.is_dir() else None
+
+
+def pool_table(filename):
+    parts = []
+    for pool in POOLS:
+        folder = plot_dir_report(pool)
+        path = folder / filename
+        config = folder / "run_configuration.json"
+        # Step 4A writes its input profile before the run configuration.
+        if (filename != "cohort_profile.csv" and path.is_file() and config.is_file()
+                and path.stat().st_mtime_ns < config.stat().st_mtime_ns):
+            print(f"{pool}: {filename} predates the saved run configuration.")
+            continue
+        frame = read_report(path)
+        if not frame.empty:
+            frame["pool"] = pool
+            parts.append(frame)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
+def label_cases(frame):
+    if frame.empty:
+        return frame
+    inferred = frame["case"].str.extract(r"^(policy|diagnostic_no_target)-", expand=False) if "case" in frame else None
+    if "case_kind" not in frame:
+        frame["case_kind"] = inferred
+    elif inferred is not None:
+        frame["case_kind"] = frame["case_kind"].fillna(inferred)
+    frame["case_kind"] = frame["case_kind"].fillna("unspecified")
+    frame["Case type"] = frame["case_kind"].replace(CASE_NAMES)
+    frame["Participation (%)"] = 100 * frame["participation"]
+    return frame
+
+
+run_report = choose_run_report()
+
+heading_report("Steps 1 and 2A · Input and network checks")
+network = read_report(TEST_RESULTS / "4. NetworkDiagnostics.csv")
+if not network.empty:
+    metrics = {"logistics_after_ward_filter": "Logistics facilities in CBD",
+               "hubs_after_ward_filter": "Hubs in CBD",
+               "pudo_after_ward_filter": "Pickup/drop-off points in CBD",
+               "pt_inside_cbd_access_stops": "CBD transit access stops",
+               "pt_outside_cbd_context_stops": "Transit context stops outside CBD",
+               "road_nodes_after_polygon_filter": "Road nodes in CBD",
+               "road_edges_after_polygon_filter": "Road edges in CBD"}
+    summary = network.loc[network.metric.isin(metrics), ["metric", "value"]].copy()
+    if not summary.empty:
+        summary["metric"] = summary.metric.map(metrics)
+        summary["value"] = pd.to_numeric(summary.value, errors="coerce")
+        show_report(summary.set_index("metric").rename(columns={"value": "Count"}))
+audit_path = newest_report(STEP2_LEARNED.rglob("Step2AAudit.csv"))
+audit = read_report(audit_path)
+if "status" in audit:
+    print(f"Preparation audit: {audit_path}")
+    show_report(audit["status"].value_counts(dropna=False).rename("Checks").to_frame())
+    issues = audit[audit.status.astype(str).str.upper().isin(["FAIL", "ERROR", "WARN", "WARNING"])]
+    if not issues.empty:
+        show_report(issues.head(12))
+elif not audit.empty:
+    print(f"Preparation audit: {audit_path}")
+    show_report(audit.head(16))
+else:
+    print(f"Preparation audit unavailable for Step 2 {STEP2_RESULTS_MODE}.")
+
+heading_report("Step 2 · Route screening at matched request limits")
+screen_path = TEST_RESULTS / f"Step2{STEP2_RESULTS_MODE}MatchedRequestBenchmark.csv"
+screen = read_report(screen_path)
+if not screen.empty:
+    records = []
+    for mode, part in screen.groupby("mode"):
+        for suffix, method in (("original", "Existing order"), ("attention", "RL4CO")):
+            checks = part[f"request_checks_{suffix}"].sum()
+            usable = part[f"usable_request_results_{suffix}"].sum()
+            records.append({"Mode": mode, "Method": method, "OD × time groups": len(part),
+                            "Request cap / group": " / ".join(map(str, sorted(part.request_budget.unique()))),
+                            "Checks": checks, "Usable requests": usable,
+                            "Usable checks (%)": 100 * usable / checks if checks else np.nan,
+                            "Final validated routes": part[f"validated_routes_{suffix}"].sum(),
+                            "Groups with a final route": part[f"validated_routes_{suffix}"].gt(0).sum()})
+    screening_table = pd.DataFrame(records)
+    show_report(screening_table.set_index(["Mode", "Method"]))
+    ax = screening_table.pivot(index="Mode", columns="Method", values="Final validated routes").plot.bar(
+        figsize=(6.2, 3.6), rot=0, width=0.65)
+    ax.set(ylabel="Final validated routes", xlabel=None)
+    ax.legend(title=None, frameon=False)
+    figure_report(ax.figure, "route_screening")
+else:
+    print(f"No matched Step 2 export for {STEP2_RESULTS_MODE} mode.")
+    for arm in ("Baseline", "RL4CO"):
+        folder = TEST_RESULTS / f"Step2{STEP2_RESULTS_MODE}-{arm}-AttentionRollout"
+        if not (folder / "TrainGeometryActiveRun.json").is_file():
+            print(f"{arm}: no active Step 2 train-geometry handoff.")
+    print("Use the Step 2 benchmark cell after both routing orders have completed.")
+
+def step3_report():
+    heading_report("Step 3 · Saved journey pools")
+    products, matches = [], []
+    mode = "PRODUCTION" if STEP2_RESULTS_MODE == "Full" else "TEST"
+    manifest_name = "Step3Manifest.json" if mode == "PRODUCTION" else "Step3Manifest_TEST.json"
+    for screening in ARMS:
+        root = TEST_RESULTS / f"Step2{STEP2_RESULTS_MODE}-{screening}-AttentionRollout" / "Step3ParcelFeasibility"
+        for journey in ARMS:
+            folder = (root if screening == journey else root / journey) / mode
+            manifest = read_json_report(folder / manifest_name)
+            outputs = manifest.get("outputs", {})
+            audit = read_report(Path(outputs["audit"])) if outputs.get("audit") else pd.DataFrame()
+            count = None
+            if outputs.get("journeys") and Path(outputs["journeys"]).is_file():
+                from pyarrow.parquet import ParquetFile
+                try:
+                    count = ParquetFile(outputs["journeys"]).metadata.num_rows
+                except (ValueError, OSError) as exc:
+                    print(f"Could not count saved journeys for {screening} | {journey}: {exc}")
+            products.append({
+                "Step 2 screening": screening, "Step 3 construction": journey,
+                "Cohorts": manifest.get("run_parcel_cohorts"), "Saved journey options": count,
+                "Kept PT journeys": manifest.get("search_counts", {}).get("kept_pt_journeys"),
+                "Kept road journeys": manifest.get("search_counts", {}).get("kept_road_journeys"),
+                "Complete PT journeys found": manifest.get("search_counts", {}).get("complete_pt_journeys_found"),
+                "Audit failures": int(audit.status.eq("FAIL").sum()) if "status" in audit else None,
+                "Production certified": manifest.get("full_production_certified"),
+                "Saved status": manifest.get("status", "No manifest saved"),
+            })
+
+        learned = (root if screening == "RL4CO" else root / "RL4CO") / mode
+        rank = read_report(learned / "Step3MatchedRankingBenchmark.csv")
+        if rank.empty:
+            print(f"{screening} screening: no held-out Step 3 benchmark saved.")
+            continue
+        if rank.duplicated(["cohort_id", "method"]).any() or set(rank.method) != {"original", "attention"}:
+            print(f"{screening} screening: saved rows do not form a two-method benchmark.")
+            continue
+        counts = rank.groupby("cohort_id").method.nunique()
+        paired = rank[rank.cohort_id.isin(counts[counts.eq(2)].index)]
+        if paired.empty or paired.groupby("cohort_id").expansion_budget.nunique().ne(1).any():
+            print(f"{screening} screening: no benchmark with a common expansion limit per cohort.")
+            continue
+        if counts.ne(2).any():
+            print(f"{screening} screening: {counts.ne(2).sum()} unpaired cohorts excluded.")
+        for method, part in paired.groupby("method"):
+            matches.append({
+                "Step 2 screening": screening,
+                "Step 3 construction": {"original": "Baseline", "attention": "RL4CO"}[method],
+                "Held-out cohorts": len(part), "Expansion cap / cohort": part.expansion_budget.max(),
+                "With complete option (%)": 100 * part.complete_options.gt(0).mean(),
+                "With 4 h option (%)": 100 * part.within_four_hours_options.gt(0).mean(),
+                "Complete options": part.complete_options.sum(), "Safe partial options": part.safe_partial_options.sum(),
+                "Kept PT journeys": part.kept_pt_journeys.sum() if "kept_pt_journeys" in part else None,
+                "Kept road journeys": part.kept_road_journeys.sum() if "kept_road_journeys" in part else None,
+                "Timed resource sets": part.distinct_timed_transport_resource_sets.sum(),
+                "Expanded states": part.expanded_states.sum(), "Road dispatch checks": part.road_dispatch_checks.sum(),
+                "Total time (s)": part.elapsed_seconds.sum(),
+            })
+
+    keys = ["Step 2 screening", "Step 3 construction"]
+    show_report(pd.DataFrame(products).set_index(keys))
+    if matches:
+        heading_report("Step 3 · Held-out benchmark at matched expansion limits")
+        table = pd.DataFrame(matches).set_index(keys)
+        show_report(table)
+        ax = table[["With complete option (%)", "With 4 h option (%)"]].plot.bar(
+            figsize=(8.3, 3.7), rot=20, width=0.68)
+        ax.set(ylabel="Held-out cohorts (%)", xlabel=None, ylim=(0, 105))
+        ax.legend(frameon=False)
+        figure_report(ax.figure, "journey_coverage")
+
+
+def passenger_and_training_report():
+    heading_report("Steps 4A–4B · Passenger inputs and journey coverage")
+    profiles = pool_table("cohort_profile.csv")
+    if not profiles.empty:
+        show_report(profiles.groupby("pool").agg(
+            cohorts=("cohort_id", "size"), candidate_journeys=("journeys", "sum"),
+            cohorts_with_complete=("complete", lambda values: values.gt(0).sum()),
+            cohorts_with_complete_pt=("complete_using_pt", lambda values: values.gt(0).sum()),
+        ))
+    survey = read_report(plot_dir_report(POOL_TO_PLOT) / "survey_station_groups.csv")
+    if {"feed", "stations", "year"}.issubset(survey):
+        print(f"Survey coverage for {POOL_TO_PLOT}")
+        show_report(survey.groupby("feed").agg(
+            survey_groups=("stations", "nunique"), oldest_year=("year", "min"), latest_year=("year", "max")))
+
+    heading_report("Step 4C · Allocation policy training")
+    training = pool_table("training.csv")
+    held_out = pool_table("policy_test.csv")
+    if training.empty and held_out.empty:
+        print("No policy training or test results saved yet.")
+    if not held_out.empty:
+        show_report(held_out.groupby("pool").reward.agg(test_cases="size", mean_test_reward="mean"))
+    focus = training[training.pool.eq(POOL_TO_PLOT)] if not training.empty else training
+    if not focus.empty:
+        # Reward and its shared-start baseline have the same mean within each start group.
+        training_trajectory = focus.assign(advantage=focus.reward - focus.baseline)
+        mean = training_trajectory.groupby("epoch").agg(
+            reward=("reward", "mean"), mean_abs_advantage=("advantage", lambda values: values.abs().mean()))
+        fig, axes = plt.subplots(1, 2, figsize=(9, 3.5), layout="constrained")
+        axes[0].plot(mean.index, mean.reward, "o-")
+        axes[0].set(xlabel="Epoch", ylabel="Mean training reward", xticks=mean.index)
+        axes[1].plot(mean.index, mean.mean_abs_advantage, "s-")
+        axes[1].set(xlabel="Epoch", ylabel="Mean absolute reward difference\nfrom the POMO baseline", xticks=mean.index)
+        fig.suptitle(POOL_TO_PLOT)
+        figure_report(fig, "training_reward", POOL_TO_PLOT)
+
+
+def feasibility_report():
+    heading_report("Step 4D · Same-day service and passenger supply")
+    service = label_cases(pool_table("scenario_feasibility.csv"))
+    if service.empty:
+        print("No scenario feasibility results saved yet.")
+    else:
+        print("Passenger counts estimate compatible trips. Carrying opportunities apply participation and rounding.")
+        show_columns(service, {
+            "pool": "Journey pool", "scenario": "Scenario", "Case type": "Case type",
+            "Participation (%)": "Participation (%)", "whole_demand": "Input parcels",
+            "expected_allocated_same_day": "Best audited same-day volume",
+            "baseline_same_day": "Same-day level without PT (L)",
+            "same_day_shortfall_vs_baseline": "Same-day shortfall vs L",
+            "same_day_shortfall_vs_demand": "Parcels not delivered same day", "minimum_pt": "Required PT parcels",
+            **PASSENGER_COLUMNS, "status": "Solver status", "max_bound": "Same-day upper bound",
+        })
+    shortfalls = pool_table("target_shortfalls.csv")
+    if shortfalls.empty:
+        return
+    heading_report("Step 4D · PT ceiling without a PT target (main PT result) and target check")
+    shortfalls["Participation (%)"] = 100 * shortfalls.participation
+    if "pt_ceiling_share_of_demand" in shortfalls:
+        shortfalls["PT ceiling (% of parcels)"] = 100 * shortfalls.pt_ceiling_share_of_demand
+    probes = shortfalls.get("relaxation", pd.Series(index=shortfalls.index, dtype=object)).notna()
+    base = shortfalls.loc[~probes]
+    show_columns(base, {
+        "PT ceiling (% of parcels)": "PT ceiling (% of parcels)",
+        "carrying_opportunities_bus": "Bus carrying places", "carrying_opportunities_train": "Train carrying places",
+        "pool": "Journey pool", "scenario": "Scenario", "Participation (%)": "Participation (%)",
+        "original_pt_target": "Required PT parcels", "best_audited_pt": "Best audited PT volume",
+        "certified_max_pt": "Certified maximum", "max_pt_bound": "Solver upper bound",
+        "certified_target_shortfall": "Certified shortfall", "status": "Solver status",
+    })
+    if probes.any():
+        print("Capacity diagnostics with one resource constraint relaxed per run")
+        show_columns(shortfalls.loc[probes], {
+            "pool": "Journey pool", "scenario": "Scenario", "Participation (%)": "Participation (%)",
+            "relaxation": "Relaxed resource", "original_pt_target": "Required PT parcels",
+            "best_audited_pt": "Best audited PT volume", "max_pt_bound": "Solver upper bound", "status": "Solver status",
+        })
+    if {"certified_target_shortfall", "original_pt_target", "certified_max_pt"}.issubset(base):
+        bounded = base[base.pool.eq(POOL_TO_PLOT) & base.certified_target_shortfall.gt(0)].copy()
+        if not bounded.empty:
+            bounded["label"] = bounded.scenario + " · " + bounded.participation.map("{:.0%}".format)
+            ax = bounded.set_index("label")[["original_pt_target", "certified_max_pt"]].rename(columns={
+                "original_pt_target": "Required", "certified_max_pt": "Certified maximum",
+            }).plot.barh(figsize=(7.2, max(3.2, 0.28 * len(bounded) + 1)))
+            ax.set(xlabel="Parcels delivered by PT", ylabel=None, title=f"Certified PT target shortfalls · {POOL_TO_PLOT}")
+            ax.legend(frameon=False)
+            ax.invert_yaxis()
+            figure_report(ax.figure, "pt_target_shortfalls", POOL_TO_PLOT)
+
+
+
+
+def allocation_report():
+    heading_report("Step 4D · Allocation benchmark")
+    bench = label_cases(pool_table("benchmark.csv"))
+    if bench.empty:
+        print("No allocation benchmark rows saved yet.")
+        return bench
+    for pool in POOLS:
+        if not bench.pool.eq(pool).any():
+            print(f"{pool}: no allocation cases saved.")
+    duplicate = bench.duplicated(CASE_KEY + ["method"], keep=False)
+    if duplicate.any():
+        print(f"{duplicate.sum()} duplicate method rows excluded from the benchmark.")
+        bench = bench.loc[~duplicate].copy()
+    bench["audited"] = yes_report(bench.valid) if "valid" in bench else False
+    bench["method_name"] = bench.method.replace(METHOD_NAMES)
+    status = bench.status.astype(str).str.casefold()
+    bench["audit_failed"] = status.eq("failed_audit")
+    bench["skipped"] = status.isin(["target_infeasible_in_candidate_pool", "no_feasible_learned_start"])
+    bench["no_audited_solution"] = ~(bench.audited | bench.audit_failed | bench.skipped)
+    bench["proven_optimal"] = bench.audited & bench.method.isin(["milp_cold", "milp_warm"]) & status.eq("optimal")
+    bench["time_limit"] = status.str.contains("time limit", regex=False)
+    bench["audited_policy"] = bench.audited & bench.case_kind.eq("policy")
+    bench["audited_diagnostic"] = bench.audited & bench.case_kind.eq("diagnostic_no_target")
+    summary = bench.groupby(["pool", "method_name"], sort=False).agg(
+        saved_cases=("case", "size"), audits_passed=("audited", "sum"), audits_failed=("audit_failed", "sum"),
+        policy_audits_passed=("audited_policy", "sum"), diagnostic_audits_passed=("audited_diagnostic", "sum"),
+        skipped=("skipped", "sum"), no_audited_solution=("no_audited_solution", "sum"),
+        proven_optimal=("proven_optimal", "sum"), reached_time_limit=("time_limit", "sum"),
+    )
+    show_report(summary)
+    print("Only saved method rows are counted. A skipped warm start indicates there was no audited learned start.")
+    focus = bench[bench.pool.eq(POOL_TO_PLOT)]
+    focus_case = (focus.scenario.isin(["S1", "S2"])
+                  | (focus.scenario.eq(SCENARIO_TO_PLOT) & np.isclose(focus.participation, PARTICIPATION_TO_PLOT)))
+    failures = focus[focus_case & focus.audit_failed]
+    if not failures.empty:
+        heading_report(f"Step 4D · Selected audit failures · {POOL_TO_PLOT}")
+        show_columns(failures, {
+            "case": "Saved case", "Case type": "Case type", "method_name": "Method",
+            "same_day_match": "Same-day mismatch", "pt_minimum": "PT target shortfall",
+            "demand_balance": "Demand balance error", "integer_parcels": "Parcel integrality error",
+            "shared_capacity": "Shared capacity excess", "passenger_load": "Passenger load excess",
+            "road_payload": "Road payload excess", "upper_bound": "Journey quantity excess",
+        })
+
+    audited = bench[bench.audited].copy()
+    if audited.empty:
+        return audited
+    if "parcel_kg" in audited:
+        reference = audited.loc[audited.method.eq("milp_cold"), CASE_KEY + ["parcel_kg", "status"]].rename(
+            columns={"parcel_kg": "cold_reference_kg", "status": "cold_reference_status"})
+        audited = audited.merge(reference, on=CASE_KEY, how="left", validate="many_to_one")
+        audited["reference_gap_pct"] = 100 * ratio_report(
+            audited.parcel_kg - audited.cold_reference_kg, audited.cold_reference_kg)
+    if "achieved_pt_share" in audited:
+        audited["pt_share_pct"] = 100 * audited.achieved_pt_share
+    if "mip_gap" in audited:
+        audited["mip_gap_pct"] = 100 * audited.mip_gap
+    heading_report("Step 4D · Audited allocations")
+    show_columns(audited, {
+        "pool": "Journey pool", "case": "Saved case", "Case type": "Case type", "scenario": "Scenario",
+        "Participation (%)": "Participation (%)", "method_name": "Method", "status": "Status",
+        "same_day": "Same day", "within_four_hours": "Within 4 h", "unmet": "Unmet", "delivered_using_pt": "Delivered by PT",
+        "target_pt_parcels": "PT target", "pt_share_pct": "PT share (%)", "vehicle_km": "Road vehicle-km",
+        "same_day_mean_arrival_min": "Arrival (min)", "same_day_mean_handling_min": "Handling completion (min)",
+        "road_kg": "Road CO₂ (kg)", "pt_parcel_kg": "PT parcel CO₂ (kg)", "parcel_kg": "Parcel CO₂ (kg)",
+        "pt_service_kg": "PT service CO₂, fixed for the pool (kg)", "reference_gap_pct": "Parcel CO₂ vs cold MILP (%)",
+        "cold_reference_status": "Cold MILP status", "mip_gap_pct": "Reported MILP gap (%)",
+        "end_to_end_seconds": "Online time (s)",
+    })
+    print("Parcel CO₂ gaps use the audited cold MILP for the same pool and case. Online time includes the warm-start proposal where applicable.")
+    return audited
+
+
+def allocation_plots(audited):
+    selected = audited[audited.pool.eq(POOL_TO_PLOT) & audited.case_kind.eq(PT_CASE_KIND)]
+    focus = selected[selected.scenario.eq(SCENARIO_TO_PLOT) &
+                     np.isclose(selected.participation, PARTICIPATION_TO_PLOT)]
+    chart_fields = {"reference_gap_pct", "end_to_end_seconds", "road_kg", "pt_parcel_kg"}
+    if focus.case.nunique() == 1 and len(focus) > 1 and chart_fields.issubset(focus):
+        points = focus.dropna(subset=["reference_gap_pct", "end_to_end_seconds"])
+        if not points.empty:
+            fig, axes = plt.subplots(1, 2, figsize=(11, 4), layout="constrained")
+            for row in points.itertuples(index=False):
+                axes[0].scatter(row.end_to_end_seconds, row.reference_gap_pct, label=row.method_name)
+            axes[0].axhline(0, color="0.55", linewidth=0.8)
+            axes[0].set(xlabel="Online time (s)", ylabel="Parcel CO₂ vs cold MILP (%)")
+            axes[0].legend(frameon=False, fontsize="small")
+            axes[1].barh(focus.method_name, focus.road_kg, label="Road")
+            axes[1].barh(focus.method_name, focus.pt_parcel_kg, left=focus.road_kg, label="Allocated PT")
+            axes[1].set(xlabel="Parcel-attributed CO₂ (kg)")
+            axes[1].legend(frameon=False)
+            fig.suptitle(f"{POOL_TO_PLOT} · {SCENARIO_TO_PLOT} · {PARTICIPATION_TO_PLOT:.0%}")
+            figure_report(fig, "runtime_gap_and_emissions", POOL_TO_PLOT)
+
+    sensitivity = selected[selected.method.eq(METHOD_FOR_SCENARIOS) & selected.participation.gt(0)]
+    if "pt_share_pct" in sensitivity and sensitivity.pt_share_pct.notna().any():
+        fig, ax = plt.subplots(figsize=(7, 4), layout="constrained")
+        for scenario, part in sensitivity.sort_values("participation").groupby("scenario"):
+            ax.plot(100 * part.participation, part.pt_share_pct, "o-", label=scenario)
+        ax.set(xlabel="Passenger participation (%)", ylabel="Delivered by PT (% of input parcels)",
+               title=f"{POOL_TO_PLOT} · {METHOD_NAMES.get(METHOD_FOR_SCENARIOS, METHOD_FOR_SCENARIOS)}")
+        ax.legend(ncol=2, frameon=False)
+        figure_report(fig, "pt_participation_sensitivity", POOL_TO_PLOT)
+
+
+def paired_report(audited):
+    heading_report("Matched same-day service · Conventional versus PT")
+    compare = pool_table("matched_service_comparison.csv")
+    if compare.empty:
+        print("No matched service report saved yet.")
+        return
+    keys = ["pool", "case", "method"]
+    meta = ["case_kind", "scenario", "participation", "same_day"]
+    if not set(keys + meta).issubset(audited):
+        print("Matched comparisons need audited allocations with saved same-day volumes.")
+        return
+    index = audited[keys + meta]
+    index = index[~index.duplicated(keys, keep=False)]
+    pairs = compare[keys + ["conventional"]].drop_duplicates()
+    pairs = pairs.merge(index, on=keys, how="inner", validate="many_to_one")
+    conventional = index[index.scenario.isin(["S1", "S2"]) & index.case_kind.eq("policy")]
+    conventional = conventional[keys + ["same_day"]].rename(
+        columns={"case": "conventional", "same_day": "conventional_same_day"})
+    pairs = pairs.merge(conventional, on=["pool", "conventional", "method"], how="inner", validate="many_to_one")
+    pairs = pairs[pairs.case_kind.eq(PT_CASE_KIND) & pairs.scenario.isin([f"S{i}" for i in range(3, 9)])
+                  & np.isclose(pairs.same_day, pairs.conventional_same_day)]
+    metrics = {"vehicle_km": "Road vehicle-km", "same_day_mean_arrival_min": "Arrival time",
+               "parcel_kg": "Parcel CO₂"}
+    rows = []
+    for metric, label in metrics.items():
+        if metric not in audited:
+            continue
+        values = audited[keys + [metric]]
+        values = values[~values.duplicated(keys, keep=False)]
+        current = pairs.merge(values.rename(columns={metric: "PT enabled"}), on=keys, validate="many_to_one")
+        current = current.merge(values.rename(columns={"case": "conventional", metric: "Conventional"}),
+                                on=["pool", "conventional", "method"], validate="many_to_one")
+        current["Metric"] = label
+        current["Reduction (%)"] = 100 * ratio_report(
+            current["Conventional"] - current["PT enabled"], current["Conventional"])
+        rows.append(current)
+    if not rows or all(frame.empty for frame in rows):
+        print("No exported PT policy pairs have two audited allocations at the same delivery level.")
+        return
+    results = pd.concat(rows, ignore_index=True)
+    results = results[results.method.eq(METHOD_FOR_SCENARIOS)].copy()
+    if results.empty:
+        print(f"No matched pair for {METHOD_FOR_SCENARIOS}.")
+        return
+    results["Participation (%)"] = 100 * results.participation
+    show_columns(results, {"pool": "Journey pool", "scenario": "PT scenario", "Participation (%)": "Participation (%)",
+                           "conventional": "Conventional case", "same_day": "Same-day parcels", "Metric": "Metric",
+                           "Conventional": "Conventional", "PT enabled": "PT enabled", "Reduction (%)": "Reduction (%)"})
+    selected = results[results.pool.eq(POOL_TO_PLOT) & np.isclose(results.participation, PARTICIPATION_TO_PLOT)]
+    if not selected.empty and not selected.duplicated(["scenario", "Metric"]).any():
+        chart = selected.pivot(index="scenario", columns="Metric", values="Reduction (%)")
+        if chart.notna().any().any():
+            ax = chart.plot.bar(figsize=(8.5, 4.2), rot=0, width=0.72)
+            ax.axhline(0, color="0.45", linewidth=0.8)
+            ax.set(xlabel="PT scenario", ylabel="Reduction vs conventional (%)",
+                   title=f"{POOL_TO_PLOT} · {PARTICIPATION_TO_PLOT:.0%} passenger participation")
+            ax.legend(frameon=False)
+            figure_report(ax.figure, "matched_service_reductions", POOL_TO_PLOT)
+
+
+step3_report()
+if run_report is None:
+    print("Step 4 results are unavailable. Set STEP4_RUN or run Step 4A to create the Step 4 folder.")
+else:
+    print(f"Step 4 run: {run_report}")
+    print("Journey pool names give the Step 2 screening method followed by the Step 3 construction method.")
+    passenger_and_training_report()
+    feasibility_report()
+    audited_allocations = allocation_report()
+    if not audited_allocations.empty:
+        allocation_plots(audited_allocations)
+        paired_report(audited_allocations)
